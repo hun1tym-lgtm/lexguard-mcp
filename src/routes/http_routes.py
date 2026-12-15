@@ -26,29 +26,10 @@ from ..models import (
     SearchAdministrativeRuleRequest,
     GetAdminRuleDetailRequest,
 )
-from contextlib import contextmanager
-import os
+from .mcp_routes import redact
 import logging
 
 logger = logging.getLogger("lexguard-mcp")
-
-
-@contextmanager
-def temporary_env(overrides: dict):
-    """임시 환경 변수 설정 컨텍스트 매니저"""
-    saved_values = {}
-    try:
-        for key, value in (overrides or {}).items():
-            saved_values[key] = os.environ.get(key)
-            if value is not None:
-                os.environ[key] = str(value)
-        yield
-    finally:
-        for key, original in saved_values.items():
-            if original is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = original
 
 
 def register_http_routes(api: FastAPI, law_service: LawService, health_service: HealthService):
@@ -71,13 +52,13 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
         message = result.get("message")
         if not message:
             message = result.get("error") if is_error else success_message
-        return {
+        return redact({
             "status": "error" if is_error else "success",
             "message": message,
             "result": payload,
             "error": result.get("error"),
             "recovery_guide": result.get("recovery_guide"),
-        }
+        })
 
     def _extract_law_name(item: dict) -> str | None:
         return (
@@ -294,7 +275,7 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
             
             return tools_list
         except Exception as e:
-            logger.exception("Error getting tools list: %s", str(e))
+            logger.error("Error getting tools list")
             return []
     
     @api.post(
@@ -423,23 +404,9 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
                     data[key] = int(data[key])
         
         try:
-            creds = {}
-            law_keys = ["LAW_API_KEY"]
-            if isinstance(env, dict):
-                for key in law_keys:
-                    if key in env:
-                        creds[key] = env[key]
-            
-            if creds:
-                masked = dict(creds)
-                for key in masked:
-                    if masked[key]:
-                        masked[key] = masked[key][:6] + "***"
-                logger.debug("Applying temporary environment overrides")
-            
+            # Credentials are request-local; never mutate process-wide os.environ.
             async def run_with_env(coro_func):
-                with temporary_env(creds):
-                    return await coro_func
+                return redact(await coro_func, extra_secrets=[env.get("LAW_API_KEY")] if isinstance(env, dict) else [])
             
             if tool_name == "health":
                 return await health_service.check_health()
@@ -519,9 +486,9 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
                 "recovery_guide": "요청한 도구가 존재하지 않습니다. 사용 가능한 도구 목록을 확인하세요."
             }
         except Exception as e:
-            logger.exception("Error in call_tool_http: %s", str(e))
+            logger.error("HTTP tool execution failed")
             return {
-                "error": f"도구 호출 중 오류 발생: {str(e)}",
+                "error": "도구 호출 중 오류 발생",
                 "recovery_guide": "시스템 오류가 발생했습니다. 서버 로그를 확인하거나 관리자에게 문의하세요."
             }
 
