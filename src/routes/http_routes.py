@@ -395,7 +395,7 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
             logger.info("Client disconnected during tool call (normal for cancelled requests)")
             return {"error": "Client disconnected", "recovery_guide": "요청이 취소되었습니다."}
         
-        env = request_data.get("env", {}) if isinstance(request_data, dict) else {}
+        request_data = {k: v for k, v in request_data.items() if k != "env"}
         
         def convert_float_to_int(data: dict, keys: list):
             """Convert float values to int for specified keys"""
@@ -406,7 +406,7 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
         try:
             # Credentials are request-local; never mutate process-wide os.environ.
             async def run_with_env(coro_func):
-                return redact(await coro_func, extra_secrets=[env.get("LAW_API_KEY")] if isinstance(env, dict) else [])
+                return redact(await coro_func)
             
             if tool_name == "health":
                 return await health_service.check_health()
