@@ -92,5 +92,47 @@ class MCPCompatibilityTests(unittest.TestCase):
         upstream = Mock(status_code=403, headers={"Content-Type":"text/html"}, text="secret-in-body", url="https://example.org/?OC=sensitive")
         self.assertNotIn("secret-in-body", json.dumps(BaseLawRepository.validate_drf_response(upstream)))
 
+    def test_concurrent_requests_use_server_credential(self):
+        import asyncio
+        import httpx
+        from src.repositories.base import BaseLawRepository
+        app = FastAPI()
+        register_mcp_routes(app, self.law, HealthService())
+        register_http_routes(app, self.law, HealthService())
+        async def exercise():
+            arrived = asyncio.Event()
+            seen = []
+            async def fake(req, arguments=None):
+                seen.append((BaseLawRepository.get_api_key(arguments), os.environ["LAW_API_KEY"]))
+                if len(seen) == 2:
+                    arrived.set()
+                await asyncio.wait_for(arrived.wait(), timeout=5)
+                return {"laws": [], "total": 0}
+            self.law.search_law.side_effect = fake
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                results = await asyncio.gather(
+                    client.post("/tools/search_law_tool", json={"query":"소방기본법","env":{"LAW_API_KEY":"caller-one"}}),
+                    client.post("/mcp", json={"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_law_tool","arguments":{"query":"소방기본법","env":{"LAW_API_KEY":"caller-two"}}}}),
+                )
+            self.assertEqual([x.status_code for x in results], [200,200])
+            self.assertEqual(seen, [("server-only-secret","server-only-secret")]*2)
+            self.assertEqual(os.environ["LAW_API_KEY"], "server-only-secret")
+        with patch.dict(os.environ, {"LAW_API_KEY":"server-only-secret"}):
+            asyncio.run(exercise())
+
+    def test_log_formatter_redacts_tracebacks(self):
+        import logging
+        import sys
+        from src.config.settings import CredentialFormatter
+        with patch.dict(os.environ, {"LAW_API_KEY":"server-secret-123", "LAWGOKR_OC":"alias-secret-456"}):
+            try:
+                raise RuntimeError("https://example.org/?OC=third-secret&target=law alias-secret-456")
+            except RuntimeError:
+                record = logging.LogRecord("lexguard-mcp", logging.ERROR, __file__, 1, "error %s", ("server-secret-123",), sys.exc_info())
+            rendered = CredentialFormatter().format(record)
+            for secret in ("server-secret-123","alias-secret-456","third-secret"):
+                self.assertNotIn(secret, rendered)
+            self.assertIn("target=law", rendered)
+
 if __name__ == "__main__":
     unittest.main()
