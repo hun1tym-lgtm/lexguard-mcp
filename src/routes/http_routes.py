@@ -173,8 +173,8 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
     async def health_check_get(request: Request):
         """HTTP GET endpoint: Health check"""
         logger.info("=" * 80)
-        logger.info(f"HEALTH GET REQUEST: Client={request.client}, Query={request.query_params}")
-        logger.info(f"Headers: {dict(request.headers)}")
+        logger.info("HEALTH GET REQUEST")
+
         result = await health_service.check_health()
         logger.info(f"Health Response: {result['status']}, Ready: {result['environment']['api_ready']}")
         logger.info("=" * 80)
@@ -184,11 +184,11 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
     async def health_check_post(request: Request):
         """HTTP POST endpoint: Health check"""
         logger.info("=" * 80)
-        logger.info(f"HEALTH POST REQUEST: Client={request.client}, Query={request.query_params}")
-        logger.info(f"Headers: {dict(request.headers)}")
+        logger.info("HEALTH POST REQUEST")
+
         try:
             body = await request.json()
-            logger.info(f"Body: {body}")
+            logger.debug("Health request body received")
         except Exception:
             logger.info("Body: <Cannot parse JSON or empty>")
         result = await health_service.check_health()
@@ -409,7 +409,7 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
     async def call_tool_http(tool_name: str, request_data: dict):
         """HTTP endpoint: Call tool"""
         try:
-            logger.debug("HTTP call_tool | tool=%s request=%s", tool_name, request_data)
+            logger.debug("HTTP call_tool | tool=%s", tool_name)
         except ClientDisconnect:
             logger.info("Client disconnected during tool call (normal for cancelled requests)")
             return {"error": "Client disconnected", "recovery_guide": "요청이 취소되었습니다."}
@@ -435,7 +435,7 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
                 for key in masked:
                     if masked[key]:
                         masked[key] = masked[key][:6] + "***"
-                logger.debug("Applying temp env | %s", masked)
+                logger.debug("Applying temporary environment overrides")
             
             async def run_with_env(coro_func):
                 with temporary_env(creds):
