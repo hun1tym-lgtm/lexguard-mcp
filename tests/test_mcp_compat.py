@@ -1,0 +1,60 @@
+import json
+import os
+import unittest
+from unittest.mock import AsyncMock, patch
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from src.routes.mcp_routes import register_mcp_routes
+from src.services.health_service import HealthService
+
+class MCPCompatibilityTests(unittest.TestCase):
+    def setUp(self):
+        self.law = AsyncMock()
+        self.law.search_law.return_value = {"laws": [], "total": 0}
+        self.law.list_law_names.return_value = {"law_names": [], "total": 0}
+        self.law.get_law_detail.return_value = {"law_name": "소방기본법", "articles": []}
+        app = FastAPI()
+        register_mcp_routes(app, self.law, HealthService())
+        self.client = TestClient(app)
+    def rpc(self, method, params=None, **kwargs):
+        return self.client.post("/mcp", json={"jsonrpc":"2.0","id":1,"method":method,"params":params or {}}, **kwargs)
+    def test_initialize(self):
+        for version in ("2025-03-26", "2025-06-18", "2025-11-25"):
+            self.assertEqual(self.rpc("initialize", {"protocolVersion":version}).json()["result"]["protocolVersion"], version)
+    def test_notification_ping_and_get(self):
+        response = self.client.post("/mcp", json={"jsonrpc":"2.0","method":"notifications/initialized"})
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.content, b"")
+        self.assertEqual(self.rpc("ping").json()["result"], {})
+        self.assertEqual(self.client.get("/mcp").status_code, 405)
+    def test_tools(self):
+        names = {t["name"] for t in self.rpc("tools/list").json()["result"]["tools"]}
+        self.assertEqual(names, {"health","legal_qa_tool","document_issue_tool","search_admin_rule_tool","get_admin_rule_detail_tool","search_law_tool","list_law_names_tool","get_law_detail_tool"})
+    def test_missing_tools_dispatch(self):
+        for name, args, mock in (
+            ("search_law_tool", {"query":"소방기본법"}, self.law.search_law),
+            ("list_law_names_tool", {}, self.law.list_law_names),
+            ("get_law_detail_tool", {"law_name":"소방기본법"}, self.law.get_law_detail),
+        ):
+            response = self.rpc("tools/call", {"name":name,"arguments":args}).json()
+            self.assertIn("result", response)
+            self.assertFalse(response["result"]["isError"])
+            mock.assert_awaited_once()
+    def test_invalid_tool_and_origin(self):
+        self.assertEqual(self.rpc("tools/call", {"name":"unknown"}).json()["error"]["code"], -32602)
+        self.assertEqual(self.rpc("ping", headers={"Origin":"https://untrusted.example"}).status_code, 403)
+    def test_sse(self):
+        response = self.rpc("ping", headers={"Accept":"text/event-stream"})
+        self.assertTrue(response.headers["content-type"].startswith("text/event-stream"))
+        self.assertEqual(json.loads(response.text.split("data: ",1)[1])["result"], {})
+    def test_secret_not_returned(self):
+        secret = "test-secret-123"
+        with patch.dict(os.environ, {"LAW_API_KEY":secret}):
+            response = self.rpc("tools/call", {"name":"health"})
+            self.assertNotIn(secret, response.text)
+            self.law.search_law.return_value = {"laws": [], "api_url": "https://example.org/?OC="+secret}
+            response = self.rpc("tools/call", {"name":"search_law_tool","arguments":{"query":"소방기본법"}})
+            self.assertNotIn(secret, response.text)
+
+if __name__ == "__main__":
+    unittest.main()
