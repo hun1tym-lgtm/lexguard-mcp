@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from src.routes.mcp_routes import register_mcp_routes
 from src.services.health_service import HealthService
+from src.routes.http_routes import register_http_routes
 
 class MCPCompatibilityTests(unittest.TestCase):
     def setUp(self):
@@ -15,6 +16,7 @@ class MCPCompatibilityTests(unittest.TestCase):
         self.law.get_law_detail.return_value = {"law_name": "소방기본법", "articles": []}
         app = FastAPI()
         register_mcp_routes(app, self.law, HealthService())
+        register_http_routes(app, self.law, HealthService())
         self.client = TestClient(app)
     def rpc(self, method, params=None, **kwargs):
         return self.client.post("/mcp", json={"jsonrpc":"2.0","id":1,"method":method,"params":params or {}}, **kwargs)
@@ -55,6 +57,23 @@ class MCPCompatibilityTests(unittest.TestCase):
             self.law.search_law.return_value = {"laws": [], "api_url": "https://example.org/?OC="+secret}
             response = self.rpc("tools/call", {"name":"search_law_tool","arguments":{"query":"소방기본법"}})
             self.assertNotIn(secret, response.text)
+
+    def test_rest_routes_preserved(self):
+        paths = self.client.get("/openapi.json").json()["paths"]
+        for path in ("/health", "/tools/search_law_tool", "/tools/list_law_names_tool", "/tools/get_law_detail_tool", "/tools/search_admin_rule_tool", "/tools/get_admin_rule_detail_tool"):
+            self.assertIn(path, paths)
+        with patch.dict(os.environ, {"LAW_API_KEY": "test-secret-123"}):
+            response = self.client.get("/health")
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn("test-secret-123", response.text)
+        response = self.client.post("/tools/search_law_tool", json={"query":"소방기본법"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "success")
+
+    def test_invalid_protocol_and_missing_argument(self):
+        self.assertEqual(self.rpc("ping", headers={"MCP-Protocol-Version":"invalid"}).status_code, 400)
+        self.assertEqual(self.rpc("tools/call", {"name":"get_law_detail_tool","arguments":{}}).json()["error"]["code"], -32602)
+        self.assertEqual(self.rpc("unknown").json()["error"]["code"], -32601)
 
 if __name__ == "__main__":
     unittest.main()
