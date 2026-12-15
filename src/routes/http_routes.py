@@ -26,29 +26,10 @@ from ..models import (
     SearchAdministrativeRuleRequest,
     GetAdminRuleDetailRequest,
 )
-from contextlib import contextmanager
-import os
+from .mcp_routes import redact
 import logging
 
 logger = logging.getLogger("lexguard-mcp")
-
-
-@contextmanager
-def temporary_env(overrides: dict):
-    """임시 환경 변수 설정 컨텍스트 매니저"""
-    saved_values = {}
-    try:
-        for key, value in (overrides or {}).items():
-            saved_values[key] = os.environ.get(key)
-            if value is not None:
-                os.environ[key] = str(value)
-        yield
-    finally:
-        for key, original in saved_values.items():
-            if original is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = original
 
 
 def register_http_routes(api: FastAPI, law_service: LawService, health_service: HealthService):
@@ -71,13 +52,13 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
         message = result.get("message")
         if not message:
             message = result.get("error") if is_error else success_message
-        return {
+        return redact({
             "status": "error" if is_error else "success",
             "message": message,
             "result": payload,
             "error": result.get("error"),
             "recovery_guide": result.get("recovery_guide"),
-        }
+        })
 
     def _extract_law_name(item: dict) -> str | None:
         return (
@@ -173,8 +154,8 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
     async def health_check_get(request: Request):
         """HTTP GET endpoint: Health check"""
         logger.info("=" * 80)
-        logger.info(f"HEALTH GET REQUEST: Client={request.client}, Query={request.query_params}")
-        logger.info(f"Headers: {dict(request.headers)}")
+        logger.info("HEALTH GET REQUEST")
+
         result = await health_service.check_health()
         logger.info(f"Health Response: {result['status']}, Ready: {result['environment']['api_ready']}")
         logger.info("=" * 80)
@@ -184,11 +165,11 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
     async def health_check_post(request: Request):
         """HTTP POST endpoint: Health check"""
         logger.info("=" * 80)
-        logger.info(f"HEALTH POST REQUEST: Client={request.client}, Query={request.query_params}")
-        logger.info(f"Headers: {dict(request.headers)}")
+        logger.info("HEALTH POST REQUEST")
+
         try:
             body = await request.json()
-            logger.info(f"Body: {body}")
+            logger.debug("Health request body received")
         except Exception:
             logger.info("Body: <Cannot parse JSON or empty>")
         result = await health_service.check_health()
@@ -294,7 +275,7 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
             
             return tools_list
         except Exception as e:
-            logger.exception("Error getting tools list: %s", str(e))
+            logger.error("Error getting tools list")
             return []
     
     @api.post(
@@ -409,12 +390,12 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
     async def call_tool_http(tool_name: str, request_data: dict):
         """HTTP endpoint: Call tool"""
         try:
-            logger.debug("HTTP call_tool | tool=%s request=%s", tool_name, request_data)
+            logger.debug("HTTP call_tool | tool=%s", tool_name)
         except ClientDisconnect:
             logger.info("Client disconnected during tool call (normal for cancelled requests)")
             return {"error": "Client disconnected", "recovery_guide": "요청이 취소되었습니다."}
         
-        env = request_data.get("env", {}) if isinstance(request_data, dict) else {}
+        request_data = {k: v for k, v in request_data.items() if k != "env"}
         
         def convert_float_to_int(data: dict, keys: list):
             """Convert float values to int for specified keys"""
@@ -423,23 +404,9 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
                     data[key] = int(data[key])
         
         try:
-            creds = {}
-            law_keys = ["LAW_API_KEY"]
-            if isinstance(env, dict):
-                for key in law_keys:
-                    if key in env:
-                        creds[key] = env[key]
-            
-            if creds:
-                masked = dict(creds)
-                for key in masked:
-                    if masked[key]:
-                        masked[key] = masked[key][:6] + "***"
-                logger.debug("Applying temp env | %s", masked)
-            
+            # Credentials are request-local; never mutate process-wide os.environ.
             async def run_with_env(coro_func):
-                with temporary_env(creds):
-                    return await coro_func
+                return redact(await coro_func)
             
             if tool_name == "health":
                 return await health_service.check_health()
@@ -519,9 +486,9 @@ def register_http_routes(api: FastAPI, law_service: LawService, health_service: 
                 "recovery_guide": "요청한 도구가 존재하지 않습니다. 사용 가능한 도구 목록을 확인하세요."
             }
         except Exception as e:
-            logger.exception("Error in call_tool_http: %s", str(e))
+            logger.error("HTTP tool execution failed")
             return {
-                "error": f"도구 호출 중 오류 발생: {str(e)}",
+                "error": "도구 호출 중 오류 발생",
                 "recovery_guide": "시스템 오류가 발생했습니다. 서버 로그를 확인하거나 관리자에게 문의하세요."
             }
 

@@ -7,6 +7,8 @@ from typing import Any
 
 import os
 import logging
+import re
+from urllib.parse import quote, quote_plus
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastmcp import FastMCP
@@ -17,6 +19,18 @@ from contextlib import asynccontextmanager
 load_dotenv()
 
 
+class CredentialFormatter(logging.Formatter):
+    """Redact configured credentials and OC URL parameters, including tracebacks."""
+    def format(self, record):
+        text = super().format(record)
+        text = re.sub(r'(?i)([?&](?:oc|law_api_key|lawgokr_oc|api_key)=)[^&#\s"<>]+', r'\1[REDACTED]', text)
+        for key in ("LAW_API_KEY", "LAWGOKR_OC"):
+            secret = os.getenv(key, "").strip()
+            if secret:
+                for token in sorted({secret, quote(secret, safe=""), quote_plus(secret)}, key=len, reverse=True):
+                    text = text.replace(token, "[REDACTED]")
+        return text
+
 def setup_logging() -> logging.Logger:
     """로깅 설정"""
     logger = logging.getLogger("lexguard-mcp")
@@ -24,9 +38,13 @@ def setup_logging() -> logging.Logger:
     logger.setLevel(level)
     if not logger.handlers:
         handler = logging.StreamHandler()
-        handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
         logger.addHandler(handler)
-    logger.propagate = True
+    for handler in logger.handlers:
+        handler.setFormatter(CredentialFormatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+    logger.propagate = False
+    # Avoid verbose third-party HTTP logs containing upstream query strings.
+    for name in ("urllib3", "requests", "httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.CRITICAL + 1)
     return logger
 
 
