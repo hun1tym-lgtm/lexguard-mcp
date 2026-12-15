@@ -1,194 +1,40 @@
-"""
-MCP Routes - MCP Streamable HTTP 엔드포인트 (3개 핵심 툴만)
-Controller 패턴: 요청을 받아 Service를 호출
-"""
+"""Stateless MCP Streamable HTTP transport; REST routes remain independent."""
 import json
-import asyncio
-import copy
+import logging
+import os
+from urllib.parse import quote, quote_plus
 from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
-from starlette.requests import ClientDisconnect
+from fastapi.responses import JSONResponse, Response
+from pydantic import ValidationError
+from ..models import SearchLawRequest, ListLawNamesRequest, GetLawDetailRequest, SearchAdministrativeRuleRequest, GetAdminRuleDetailRequest
+from ..services.administrative_rule_service import AdministrativeRuleService
 from ..services.law_service import LawService
 from ..services.health_service import HealthService
 from ..services.smart_search_service import SmartSearchService
 from ..services.situation_guidance_service import SituationGuidanceService
 from ..utils.response_truncator import shrink_response_bytes
-import logging
+from ..utils.response_formatter import format_mcp_response
 
 logger = logging.getLogger("lexguard-mcp")
+VERSIONS = {"2025-03-26", "2025-06-18", "2025-11-25"}
+DEFAULT_VERSION = "2025-06-18"
 
+def redact(value):
+    secret = os.getenv("LAW_API_KEY", "")
+    if isinstance(value, dict):
+        return {k: redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    if isinstance(value, str) and secret:
+        for token in {secret, quote(secret, safe=""), quote_plus(secret)}:
+            value = value.replace(token, "[REDACTED]")
+    return value
 
 def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: HealthService):
-    """MCP Streamable HTTP 엔드포인트 등록 (3개 핵심 툴만)"""
-    smart_search_service = SmartSearchService()
-    situation_guidance_service = SituationGuidanceService()
-    
-    # 모든 요청 로깅 미들웨어 (디버깅용) - Health Check 요청 제외
-    @api.middleware("http")
-    async def log_all_requests(request: Request, call_next):
-        is_health_check = (
-            request.url.path == "/health" or 
-            request.headers.get("render-health-check") == "1"
-        )
-        
-        if not is_health_check:
-            logger.info("=" * 80)
-            logger.info(f"ALL REQUEST: {request.method} {request.url}")
-            logger.info(f"Client: {request.client}")
-            logger.info(f"Path: {request.url.path}")
-            logger.info(f"Headers: {dict(request.headers)}")
-        
-        try:
-            response = await call_next(request)
-            
-            if not is_health_check:
-                logger.info(f"Response Status: {response.status_code}")
-                logger.info("=" * 80)
-            
-            return response
-        except Exception as e:
-            logger.exception(f"Request error: {e}")
-            if not is_health_check:
-                logger.info("=" * 80)
-            raise
-    
-    @api.options("/mcp", include_in_schema=False)
-    async def mcp_options(request: Request):
-        """CORS preflight 요청 처리"""
-        logger.info("MCP OPTIONS request received")
-        from fastapi.responses import Response
-        return Response(
-            status_code=200,
-            headers={
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                "Access-Control-Allow-Headers": "Content-Type, Accept, Mcp-Session-Id",
-                "Access-Control-Max-Age": "86400"
-            }
-        )
-    
-    @api.get("/mcp", include_in_schema=False)
-    async def mcp_get_sse_stream(request: Request):
-        """MCP Streamable HTTP GET 엔드포인트"""
-        accept_header = request.headers.get("Accept", "")
-        logger.info("=" * 80)
-        logger.info("MCP GET request received")
-        logger.info(f"Accept: {accept_header}")
-        logger.info(f"Client: {request.client}")
-        logger.info(f"Headers: {dict(request.headers)}")
-        logger.info("=" * 80)
-        
-        if accept_header and "text/event-stream" not in accept_header and "*/*" not in accept_header:
-            from fastapi import HTTPException
-            logger.warning("MCP GET: Unsupported Accept header: %s", accept_header)
-            raise HTTPException(status_code=405, detail="Method Not Allowed: SSE stream not supported")
-        
-        async def server_to_client_stream():
-            yield f"data: {json.dumps({'type': 'stream_opened'})}\n\n"
-            try:
-                while True:
-                    await asyncio.sleep(1)
-            except asyncio.CancelledError:
-                logger.debug("SSE stream closed by client")
-        
-        return StreamingResponse(
-            server_to_client_stream(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no"
-            }
-        )
-    
-    @api.post("/mcp", include_in_schema=False)
-    async def mcp_streamable_http(request: Request):
-        """
-        MCP Streamable HTTP 엔드포인트 (3개 핵심 툴만)
-        JSON-RPC 2.0 메시지를 받아서 SSE로 스트리밍 응답
-        """
-        accept_header = request.headers.get("Accept", "")
-        content_type_header = request.headers.get("Content-Type", "")
-        session_id_header = request.headers.get("Mcp-Session-Id", "")
-        origin_header = request.headers.get("Origin", "")
-        # 요청 본문을 먼저 읽어서 캐시 (한 번만 읽을 수 있으므로)
-        try:
-            cached_body = await request.body()
-            cached_body_text = cached_body.decode("utf-8")
-        except ClientDisconnect:
-            logger.info("⚠️ Client disconnected before POST handler could read body")
-            cached_body = b""
-            cached_body_text = ""
-        except Exception as e:
-            logger.error("❌ Failed to read request body in POST handler: %s", e)
-            cached_body = b""
-            cached_body_text = ""
-        
-        logger.info("=" * 80)
-        logger.info("MCP POST REQUEST RECEIVED")
-        logger.info("  Method: POST")
-        logger.info("  Path: /mcp")
-        logger.info("  Headers:")
-        logger.info("    Accept: %s", accept_header)
-        logger.info("    Content-Type: %s", content_type_header)
-        logger.info("    Mcp-Session-Id: %s", session_id_header or "(없음)")
-        logger.info("    Origin: %s", origin_header or "(없음)")
-        logger.info("  Body length: %d bytes", len(cached_body))
-        if cached_body_text:
-            logger.info("  Body preview: %s", cached_body_text[:200])
-        logger.info("=" * 80)
-        
-        async def generate():
-            logger.info("=" * 80)
-            logger.info("🔄 SSE GENERATE STARTED - Client is consuming the stream")
-            logger.info("=" * 80)
-            
-            body_bytes = cached_body
-            body_text = cached_body_text
-            
-            if not body_bytes:
-                logger.warning("⚠️ Empty request body")
-                return
-            
-            try:
-                logger.info("📝 Processing MCP request: %s", body_text[:200] if body_text else "empty")
-                
-                data = json.loads(body_text)
-                request_id = data.get("id")
-                method = data.get("method")
-                params = data.get("params", {})
-                
-                # initialize 처리
-                if method == "initialize":
-                    response = {
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "result": {
-                            "protocolVersion": "2025-06-18",
-                            "capabilities": {
-                                "tools": {}
-                            },
-                            "serverInfo": {
-                                "name": "lexguard-mcp",
-                                "version": "1.0.0"
-                            }
-                        }
-                    }
-                    response_json = json.dumps(response, ensure_ascii=False)
-                    logger.info("MCP: initialize response | length=%d", len(response_json))
-                    logger.info("Response Status: 200")
-                    logger.info("=" * 80)
-                    yield f"data: {response_json}\n\n"
-                
-                # notifications/initialized 처리
-                elif method == "notifications/initialized":
-                    logger.info("Response Status: 200")
-                    logger.info("=" * 80)
-                    return
-                
-                # tools/list 처리 (3개 툴만)
-                elif method == "tools/list":
-                    tools_list = [
+    smart = SmartSearchService()
+    situation = SituationGuidanceService()
+    admin = AdministrativeRuleService()
+    tools_list = [
                         {
                             "name": "legal_qa_tool",
                             "priority": 1,
@@ -348,199 +194,103 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
                                 "required": ["rule_name"]
                             }
                         }
+                    , 
+                        {"name": "search_law_tool", "description": "법령명 또는 키워드로 법령 검색", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "page": {"type": "integer", "minimum": 1, "default": 1}, "per_page": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10}}, "required": ["query"]}},
+                        {"name": "list_law_names_tool", "description": "법령명 목록 조회", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "page": {"type": "integer", "minimum": 1, "default": 1}, "per_page": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}}},
+                        {"name": "get_law_detail_tool", "description": "정확한 법령명으로 법령 상세 및 조문 조회", "inputSchema": {"type": "object", "properties": {"law_name": {"type": "string"}}, "required": ["law_name"]}}
                     ]
-                    
-                    # MCP 표준 필드만 노출
-                    mcp_tools = []
-                    for tool in tools_list:
-                        annotations = {}
-                        if "priority" in tool:
-                            annotations["priority"] = tool.get("priority")
-                        if "category" in tool:
-                            annotations["category"] = tool.get("category")
-                        filtered = {
-                            "name": tool.get("name"),
-                            "description": tool.get("description"),
-                            "inputSchema": tool.get("inputSchema"),
-                            "outputSchema": tool.get("outputSchema")
-                        }
-                        filtered = {k: v for k, v in filtered.items() if v is not None}
-                        if annotations:
-                            filtered["annotations"] = annotations
-                        mcp_tools.append(filtered)
-                    
-                    response = {
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "result": {
-                            "tools": mcp_tools
-                        }
-                    }
-                    response_json = json.dumps(response, ensure_ascii=False)
-                    logger.info("MCP: tools/list response | length=%d tools_count=%d",
-                               len(response_json),
-                               len(mcp_tools))
-                    yield f"data: {response_json}\n\n"
-                
-                # tools/call 처리 (3개 툴만)
-                elif method == "tools/call":
-                    tool_name = params.get("name")
-                    arguments = params.get("arguments", {})
-                    
-                    logger.info("MCP tool call | tool=%s arguments=%s", tool_name, arguments)
-                    
-                    result = None
-                    try:
-                        if tool_name == "health":
-                            result = await health_service.check_health()
-                        
-                        elif tool_name == "legal_qa_tool":
-                            query = arguments.get("query")
-                            max_results = arguments.get("max_results_per_type", 3)
-                            logger.debug("Calling comprehensive_search_v2 | query=%s max_results=%d",
-                                       query, max_results)
-                            result = await smart_search_service.comprehensive_search_v2(
-                                query,
-                                max_results
-                            )
-                        
-                        elif tool_name == "document_issue_tool":
-                            document_text = arguments.get("document_text")
-                            auto_search = arguments.get("auto_search", True)
-                            max_clauses = arguments.get("max_clauses", 3)
-                            max_results = arguments.get("max_results_per_type", 3)
-                            logger.debug("Calling document_issue_tool | doc_len=%d auto_search=%s max_clauses=%d max_results=%d",
-                                       len(document_text) if document_text else 0,
-                                       auto_search, max_clauses, max_results)
-                            result = await situation_guidance_service.document_issue_analysis(
-                                document_text,
-                                auto_search,
-                                max_clauses,
-                                max_results
-                            )
-                        
-                        elif tool_name == "search_admin_rule_tool":
-                            query = arguments.get("query")
-                            page = arguments.get("page", 1)
-                            per_page = arguments.get("per_page", 10)
-                            if not query:
-                                result = {
-                                    "error": "필수 파라미터 누락: query",
-                                    "recovery_guide": "행정규칙 검색어(query)를 입력해주세요."
-                                }
-                            else:
-                                from ..models import SearchAdministrativeRuleRequest
-                                from ..services.administrative_rule_service import AdministrativeRuleService
-                                req = SearchAdministrativeRuleRequest(query=query, page=page, per_page=per_page)
-                                admin_rule_service = AdministrativeRuleService()
-                                result = await admin_rule_service.search_administrative_rule(req, arguments=arguments)
+    # Standard annotations only; all tools are read-only.
+    public_tools = [
+        {**{k: v for k, v in tool.items() if k in {"name", "description", "inputSchema"}},
+         "annotations": {"readOnlyHint": True, "openWorldHint": True}}
+        for tool in tools_list
+    ]
+    tool_names = {tool["name"] for tool in public_tools}
+    async def dispatch(name, args):
+        if name == "health":
+            return await health_service.check_health()
+        if name == "search_law_tool":
+            req = SearchLawRequest(**args)
+            return await law_service.search_law(req, arguments=req.model_dump(exclude_none=True))
+        if name == "list_law_names_tool":
+            req = ListLawNamesRequest(**args)
+            return await law_service.list_law_names(req, arguments=req.model_dump(exclude_none=True))
+        if name == "get_law_detail_tool":
+            req = GetLawDetailRequest(**args)
+            return await law_service.get_law_detail(req, arguments=req.model_dump(exclude_none=True))
+        if name == "search_admin_rule_tool":
+            req = SearchAdministrativeRuleRequest(**args)
+            return await admin.search_administrative_rule(req, arguments=req.model_dump(exclude_none=True))
+        if name == "get_admin_rule_detail_tool":
+            req = GetAdminRuleDetailRequest(**args)
+            return await admin.get_administrative_rule_detail(req, arguments=req.model_dump(exclude_none=True))
+        if name == "legal_qa_tool":
+            return await smart.comprehensive_search_v2(args["query"], args.get("max_results_per_type", 3))
+        if name == "document_issue_tool":
+            return await situation.document_issue_analysis(args["document_text"], args.get("auto_search", True), args.get("max_clauses", 3), args.get("max_results_per_type", 3))
+        raise ValueError("Unknown tool")
 
-                        elif tool_name == "get_admin_rule_detail_tool":
-                            rule_name = arguments.get("rule_name")
-                            if not rule_name:
-                                result = {
-                                    "error": "필수 파라미터 누락: rule_name",
-                                    "recovery_guide": "행정규칙명(rule_name)을 입력해주세요. 예: '공무원 여비 규정'"
-                                }
-                            else:
-                                from ..models import GetAdminRuleDetailRequest
-                                from ..services.administrative_rule_service import AdministrativeRuleService
-                                req = GetAdminRuleDetailRequest(rule_name=rule_name)
-                                admin_rule_service = AdministrativeRuleService()
-                                result = await admin_rule_service.get_administrative_rule_detail(req, arguments=arguments)
-                        
-                        else:
-                            result = {"error": f"Unknown tool: {tool_name}"}
-                    
-                    except Exception as e:
-                        logger.error("Tool call error | tool=%s error=%s", tool_name, str(e), exc_info=True)
-                        result = {"error": str(e)}
-                    
-                    # Response 생성 및 전송
-                    if result:
-                        # JSON 직렬화를 위해 데이터 정리
-                        def clean_for_json(obj):
-                            if isinstance(obj, dict):
-                                return {k: clean_for_json(v) for k, v in obj.items()}
-                            elif isinstance(obj, list):
-                                return [clean_for_json(item) for item in obj]
-                            elif isinstance(obj, str):
-                                return "".join(ch for ch in obj if ord(ch) not in range(0x00, 0x09) and ord(ch) not in range(0x0B, 0x0D) and ord(ch) not in range(0x0E, 0x20))
-                            else:
-                                return obj
-                        
-                        cleaned_result = clean_for_json(result)
-                        final_result = copy.deepcopy(cleaned_result)
-                        final_result = shrink_response_bytes(final_result, request_id)
-                        
-                        # MCP 표준 형식으로 변환
-                        from ..utils.response_formatter import format_mcp_response
-                        mcp_formatted = format_mcp_response(final_result, tool_name)
-                        
-                        response = {
-                            "jsonrpc": "2.0",
-                            "id": request_id,
-                            "result": mcp_formatted
-                        }
-                        response_json = json.dumps(response, ensure_ascii=False)
-                        logger.info("MCP: Sending final response | tool=%s has_error=%s result_size=%d",
-                                   tool_name, "error" in final_result, len(json.dumps(final_result, ensure_ascii=False)))
-                        logger.info("MCP: Response JSON length=%d (first 300 chars): %s",
-                                   len(response_json), response_json[:300])
-                        logger.info("MCP: Yielding SSE event | length=%d", len(response_json))
-                        yield f"data: {response_json}\n\n"
-                    else:
-                        error_response = {
-                            "jsonrpc": "2.0",
-                            "id": request_id,
-                            "error": {
-                                "code": -32603,
-                                "message": "Tool returned no result"
-                            }
-                        }
-                        yield f"data: {json.dumps(error_response, ensure_ascii=False)}\n\n"
-                
-                else:
-                    error_response = {
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "error": {
-                            "code": -32601,
-                            "message": f"Unknown method: {method}"
-                        }
-                    }
-                    yield f"data: {json.dumps(error_response, ensure_ascii=False)}\n\n"
-            
-            except json.JSONDecodeError as e:
-                logger.error("Invalid JSON in request body: %s", e, exc_info=True)
-                error_response = {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {
-                        "code": -32700,
-                        "message": "Parse error: Invalid JSON"
-                    }
-                }
-                yield f"data: {json.dumps(error_response, ensure_ascii=False)}\n\n"
-            except Exception as e:
-                logger.error("MCP request processing error: %s", e, exc_info=True)
-                error_response = {
-                    "jsonrpc": "2.0",
-                    "id": request_id if 'request_id' in locals() else None,
-                    "error": {
-                        "code": -32603,
-                        "message": f"Internal error: {str(e)}"
-                    }
-                }
-                yield f"data: {json.dumps(error_response, ensure_ascii=False)}\n\n"
-        
-        logger.info("MCP POST RESPONSE (SSE)")
-        logger.info("  Status: 200")
-        logger.info("  Content-Type: text/event-stream")
-        logger.info("=" * 80)
-        
-        return StreamingResponse(
-            generate(),
-            media_type="text/event-stream"
-        )
+    @api.get("/mcp", include_in_schema=False)
+    @api.delete("/mcp", include_in_schema=False)
+    async def unsupported_stream():
+        return Response(status_code=405, headers={"Allow": "POST"})
 
+    @api.post("/mcp", include_in_schema=False)
+    async def mcp_streamable_http(request: Request):
+        # Optional explicit browser origin allowlist; reject untrusted origins.
+        origin = request.headers.get("origin")
+        allowed = {x.strip() for x in os.getenv("MCP_ALLOWED_ORIGINS", "https://chatgpt.com,https://chat.openai.com").split(",")}
+        if origin and origin not in allowed:
+            return Response(status_code=403)
+        version = request.headers.get("mcp-protocol-version")
+        if version and version not in VERSIONS:
+            return Response(status_code=400)
+        accept = request.headers.get("accept", "*/*")
+        if not any(t in accept for t in ("application/json", "text/event-stream", "*/*")):
+            return Response(status_code=406)
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            return Response(status_code=415)
+        def reply(payload, status=200):
+            if "application/json" not in accept and "text/event-stream" in accept and status == 200:
+                return Response("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n", media_type="text/event-stream")
+            return JSONResponse(payload, status_code=status)
+        def error(code, message, rid=None, status=200):
+            return reply({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}, status)
+        try:
+            data = await request.json()
+        except Exception:
+            return error(-32700, "Parse error", status=400)
+        if not isinstance(data, dict) or data.get("jsonrpc") != "2.0" or not isinstance(data.get("method"), str):
+            return error(-32600, "Invalid request", status=400)
+        rid, method = data.get("id"), data["method"]
+        params = data.get("params", {})
+        if "id" not in data:
+            return Response(status_code=202)
+        if not isinstance(params, dict):
+            return error(-32602, "Invalid params", rid)
+        if method == "initialize":
+            requested = params.get("protocolVersion")
+            result = {"protocolVersion": requested if requested in VERSIONS else DEFAULT_VERSION, "capabilities": {"tools": {}}, "serverInfo": {"name": "lexguard-mcp", "version": "1.2.1"}}
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": public_tools}
+        elif method == "tools/call":
+            name, args = params.get("name"), params.get("arguments", {})
+            if not isinstance(name, str) or name not in tool_names or not isinstance(args, dict):
+                return error(-32602, "Unknown tool or invalid arguments", rid)
+            schema = next(t["inputSchema"] for t in public_tools if t["name"] == name)
+            if any(k not in args for k in schema.get("required", [])):
+                return error(-32602, "Missing required argument", rid)
+            try:
+                raw = await dispatch(name, args)
+                safe = shrink_response_bytes(redact(raw), rid)
+                result = redact(format_mcp_response(safe, name))
+            except (ValidationError, KeyError, TypeError, ValueError):
+                return error(-32602, "Invalid tool arguments", rid)
+            except Exception:
+                logger.error("MCP tool execution failed: %s", name)
+                result = {"content": [{"type": "text", "text": "Tool execution failed"}], "isError": True}
+        else:
+            return error(-32601, "Method not found", rid)
+        return reply({"jsonrpc": "2.0", "id": rid, "result": result})
