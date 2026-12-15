@@ -80,10 +80,7 @@ class BaseLawRepository:
         """API 키를 마스킹(앞4+뒤4)하여 반환합니다."""
         if not api_key or not isinstance(api_key, str):
             return ""
-        key = api_key.strip()
-        if len(key) <= 8:
-            return key[:2] + "****" + key[-2:]
-        return key[:4] + "****" + key[-4:]
+        return "[REDACTED]"
 
     @classmethod
     def attach_api_key(cls, params: dict, arguments: Optional[dict] = None, request_url: Optional[str] = None):
@@ -98,7 +95,7 @@ class BaseLawRepository:
                 "api_url": request_url,
             }
         params["OC"] = api_key
-        logger.info("DRF request | url=%s OC=%s", request_url or "", cls.mask_api_key(api_key))
+        logger.info("DRF request initiated")
         return api_key, None
 
     @staticmethod
@@ -109,14 +106,14 @@ class BaseLawRepository:
         try:
             parsed = urllib.parse.urlparse(url)
             query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-            if "OC" in query:
-                masked = BaseLawRepository.mask_api_key(query["OC"][0])
-                query["OC"] = [masked]
+            for key in list(query):
+                if key.lower() in {"oc", "law_api_key", "lawgokr_oc", "api_key"}:
+                    query[key] = ["[REDACTED]"]
             new_query = urllib.parse.urlencode(query, doseq=True)
             return urllib.parse.urlunparse(parsed._replace(query=new_query))
         except Exception as e:
-            logger.debug("URL sanitization failed: %s", e)
-            return url
+            logger.debug("URL sanitization failed")
+            return "[REDACTED]"
 
     @staticmethod
     def _has_html_body(body: str) -> bool:
@@ -140,7 +137,7 @@ class BaseLawRepository:
         is_html = "text/html" in content_type.lower() or cls._has_html_body(body)
         sanitized_url = cls._sanitize_url(getattr(response, "url", ""))
         snippet = " ".join(body.strip().split())
-        short_snippet = snippet[:200]
+        short_snippet = "[upstream body omitted]"
 
         if status_code in (401, 403):
             logger.warning(
