@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import re
 from urllib.parse import quote, quote_plus
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
@@ -19,16 +20,21 @@ logger = logging.getLogger("lexguard-mcp")
 VERSIONS = {"2025-03-26", "2025-06-18", "2025-11-25"}
 DEFAULT_VERSION = "2025-06-18"
 
-def redact(value):
-    secret = os.getenv("LAW_API_KEY", "")
-    if isinstance(value, dict):
-        return {k: redact(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [redact(v) for v in value]
-    if isinstance(value, str) and secret:
-        for token in {secret, quote(secret, safe=""), quote_plus(secret)}:
-            value = value.replace(token, "[REDACTED]")
-    return value
+def redact(value, extra_secrets=()):
+    secrets = [os.getenv("LAW_API_KEY", ""), os.getenv("LAWGOKR_OC", ""), *extra_secrets]
+    tokens = {encoded for secret in secrets if isinstance(secret, str) and secret.strip()
+              for encoded in (secret, secret.strip(), quote(secret, safe=""), quote_plus(secret))}
+    def clean(obj):
+        if isinstance(obj, dict):
+            return {k: ("[REDACTED]" if str(k).lower() in {"oc", "law_api_key", "lawgokr_oc", "api_key"} and isinstance(v, str) else clean(v)) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [clean(v) for v in obj]
+        if isinstance(obj, str):
+            obj = re.sub(r"(?i)([?&](?:oc|law_api_key|lawgokr_oc|api_key)=)[^&#\s\"<>]+", r"\1[REDACTED]", obj)
+            for token in sorted(tokens, key=len, reverse=True):
+                obj = obj.replace(token, "[REDACTED]")
+        return obj
+    return clean(value)
 
 def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: HealthService):
     smart = SmartSearchService()
