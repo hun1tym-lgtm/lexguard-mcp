@@ -75,5 +75,22 @@ class MCPCompatibilityTests(unittest.TestCase):
         self.assertEqual(self.rpc("tools/call", {"name":"get_law_detail_tool","arguments":{}}).json()["error"]["code"], -32602)
         self.assertEqual(self.rpc("unknown").json()["error"]["code"], -32601)
 
+    def test_rest_credential_redaction(self):
+        with patch.dict(os.environ, {"LAW_API_KEY":"server-secret-123", "LAWGOKR_OC":"alias-secret-456"}):
+            self.law.search_law.return_value = {"laws":[{"법령명":"소방기본법","법령상세링크":"https://example.org/?OC=other-secret","note":"alias-secret-456"}], "api_url":"https://example.org/?OC=server-secret-123"}
+            response = self.client.post("/tools/search_law_tool", json={"query":"소방기본법"})
+            self.assertEqual(response.status_code, 200)
+            for secret in ("server-secret-123","alias-secret-456","other-secret"):
+                self.assertNotIn(secret,response.text)
+            self.assertIn("소방기본법",response.text)
+
+    def test_repository_diagnostics_redact(self):
+        from src.repositories.base import BaseLawRepository
+        self.assertNotIn("tiny", BaseLawRepository.mask_api_key("tiny"))
+        self.assertNotIn("sensitive", BaseLawRepository._sanitize_url("https://example.org/?oc=sensitive&target=law"))
+        from unittest.mock import Mock
+        upstream = Mock(status_code=403, headers={"Content-Type":"text/html"}, text="secret-in-body", url="https://example.org/?OC=sensitive")
+        self.assertNotIn("secret-in-body", json.dumps(BaseLawRepository.validate_drf_response(upstream)))
+
 if __name__ == "__main__":
     unittest.main()
