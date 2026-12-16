@@ -33,7 +33,10 @@ def technical_extract(body, number):
                 "extraction_start":None,"extraction_end":None,"related_tables":[],
                 "unresolved_references":image_ids(body),"warnings":[reason],
                 "note":"경계 불명확: 전체 원문 반환"}
-    if len(hits)!=1:
+    # An inline repetition of the requested number followed by prose may be
+    # another heading lost in whitespace normalization. Fail closed.
+    repeats = list(re.finditer(r'(?<!\d)(?<!\d\.)'+re.escape(number)+r'\s+(?=[가-힣"“「])',body))
+    if len(repeats)>1 or len(hits)!=1:
         return fallback("동일 번호의 경계 후보가 여러 개입니다.")
     start = hits[0][1].start()
     previous = key
@@ -85,7 +88,9 @@ def verify_pages(pages, expected_hash=None):
     duplicates=[i for i,n in counts.items() if n>1]
     keys=("name","version_id","effective_date","section","total_pages","source_sha256")
     consistent=all(all(p.get(k)==first.get(k) for k in keys) for p in pages)
-    ordered=all(i in range(1,total+1) for i in counts) and not missing and not duplicates
+    ordered=all(type(i) is int and i in range(1,total+1) for i in counts) and not missing and not duplicates
+    page_hashes_valid=all(isinstance(p.get("source_text"),str) and (not p.get("page_sha256") or digest(p["source_text"])==p["page_sha256"]) for p in pages)
+    ordered=ordered and page_hashes_valid
     raw="".join(p.get("source_text","") for p in sorted(pages,key=lambda x:x["page"])) if ordered else ""
     actual=digest(raw) if ordered else None
     valid=False
@@ -98,7 +103,7 @@ def verify_pages(pages, expected_hash=None):
     expected=expected_hash or first.get("source_sha256")
     checksum=bool(expected and actual==expected and first.get("source_sha256")==expected)
     return {"total_pages":total,"retrieved_pages":len(pages),"missing_pages":missing,
-            "duplicate_pages":duplicates,"version_consistent":consistent,"json_valid":valid,
+            "duplicate_pages":duplicates,"version_consistent":consistent if all(first.get(k) is not None for k in ("name","version_id","effective_date")) else None,"json_valid":valid,
             "source_sha256":expected,"reconstructed_sha256":actual,"checksum_verified":checksum,
-            "source_complete":bool(ordered and consistent and valid and checksum),
+            "source_complete":bool(ordered and consistent and valid and checksum),"page_hashes_valid":page_hashes_valid,
             "unresolved_images":image_ids(raw.replace(r'\"','"')) if ordered else []}
