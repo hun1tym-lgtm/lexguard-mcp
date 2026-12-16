@@ -2,7 +2,7 @@
 import asyncio
 import json
 import re
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit, parse_qsl, urlencode, urlunsplit
 import requests
 from ..repositories.base import BaseLawRepository, LAW_API_BASE_URL, LAW_API_SEARCH_URL
 
@@ -38,6 +38,30 @@ def article_key(number, branch=None):
         raise ValueError("invalid article")
     return int(m[1]), int(m[2] or branch or 0)
 
+def official_link(value):
+    if not isinstance(value,str) or not value:
+        return None
+    url = urlsplit(urljoin("https://www.law.go.kr/",value))
+    if url.scheme not in ("https","http") or url.hostname not in ("law.go.kr","www.law.go.kr") or url.username or url.password:
+        return None
+    query = urlencode([(k,v) for k,v in parse_qsl(url.query) if k.lower() not in {"oc","api_key","law_api_key","lawgokr_oc"}])
+    return urlunsplit(("https",url.hostname,url.path,query,""))
+
+def attachments(value):
+    out = []
+    if isinstance(value,dict):
+        for k,v in value.items():
+            if ("링크" in k or "파일" in k) and isinstance(v,str):
+                link = official_link(v) if v.startswith(("/","https://","http://")) else None
+                if link:
+                    out.append({"field":k,"url":link})
+            elif isinstance(v,(dict,list)):
+                out.extend(attachments(v))
+    elif isinstance(value,list):
+        for item in value:
+            out.extend(attachments(item))
+    return out
+
 class ResearchService(BaseLawRepository):
     def fetch(self, url, params):
         _, error = self.attach_api_key(params, None, url)
@@ -69,7 +93,7 @@ class ResearchService(BaseLawRepository):
             data = self.fetch(LAW_API_BASE_URL, {"target":target,"type":"JSON",("MST" if kind=="law" else "ID"):str(version_id)})
             if "error" in data:
                 return data
-            root = data.get("법령" if kind=="law" else "행정규칙")
+            root = data.get("법령") if kind=="law" else (data.get("AdmRulService") or data.get("행정규칙"))
             if not isinstance(root, dict):
                 return {"error":"지원되는 원문 구조를 확인하지 못했습니다."}
             info = root.get("기본정보", root.get("행정규칙기본정보", {}))
@@ -78,7 +102,30 @@ class ResearchService(BaseLawRepository):
                 return {"error":"원문 명칭 검증 실패","actual_name":actual}
             articles = seq(root.get("조문",{}).get("조문단위")) if isinstance(root.get("조문"),dict) else seq(root.get("조문"))
             annexes = seq(root.get("별표",{}).get("별표단위")) if isinstance(root.get("별표"),dict) else seq(root.get("별표"))
-            if section=="article":
+            if section=="article" and kind=="rule":
+                body = root.get("조문내용")
+                if isinstance(body,list):
+                    key = article_key(number)
+                    selected = []
+                    for entry in body:
+                        if isinstance(entry,str):
+                            m = re.match(r"^제\s*\d+\s*조(?:\s*의\s*\d+)?",entry.strip())
+                            if m and article_key(m.group())==key:
+                                selected.append(entry)
+                    if len(selected)!=1:
+                        return {"error":"행정규칙 조문을 정확히 확인하지 못했습니다."}
+                    value = selected[0]
+                elif isinstance(body,str):
+                    if not number or not re.fullmatch(r"\d+(?:\.\d+)+",number):
+                        return {"error":"기술기준은 2.2.1 같은 번호를 입력하세요."}
+                    # Flattened technical text has no reliable paragraph delimiters.
+                    # Preserve full body and identify the requested literal marker; never guess its end.
+                    if not re.search(r"(?<![\d.])"+re.escape(number)+r"(?![\d.])",body):
+                        return {"error":"기술기준 번호를 확인하지 못했습니다."}
+                    value = {"requested_number":number,"body":body,"note":"원문에 줄바꿈이 없어 전체 본문을 반환합니다. 해당 번호와 하위 조건을 확인하세요."}
+                else:
+                    return {"error":"행정규칙 본문 구조 미지원"}
+            elif section=="article":
                 key = article_key(number)
                 selected = [a for a in articles if a.get("조문여부","조문")=="조문" and a.get("조문번호") and article_key(a["조문번호"],a.get("조문가지번호"))==key]
                 if len(selected)!=1:
@@ -88,12 +135,16 @@ class ResearchService(BaseLawRepository):
                 value = [a for a in annexes if not number or str(a.get("별표번호","")).lstrip("0")==str(number).lstrip("0")]
                 if not value:
                     return {"error":"해당 별표를 확인하지 못했습니다."}
+            elif section=="attachments":
+                value = attachments({"별표":root.get("별표"),"첨부파일":root.get("첨부파일")})
+                if not value:
+                    return {"error":"원문에서 공식 첨부파일 링크를 확인하지 못했습니다."}
             elif section=="supplement":
                 value = root.get("부칙")
             elif section=="revision":
                 value = {"개정문":root.get("개정문"),"제개정이유":root.get("제개정이유")}
             elif section=="index":
-                value = {"articles":[{k:a.get(k) for k in ("조문번호","조문가지번호","조문제목")} for a in articles],"annexes":[{k:a.get(k) for k in ("별표번호","별표가지번호","별표제목")} for a in annexes],"sections":list(root)}
+                value = {"articles":[{k:a.get(k) for k in ("조문번호","조문가지번호","조문제목")} for a in articles],"annexes":[{k:a.get(k) for k in ("별표번호","별표가지번호","별표제목")} for a in annexes],"sections":list(root),"rule_body_type":type(root.get("조문내용")).__name__ if kind=="rule" else None}
             else:
                 value = root
             if value is None:
