@@ -15,6 +15,7 @@ from ..services.smart_search_service import SmartSearchService
 from ..services.situation_guidance_service import SituationGuidanceService
 from ..utils.response_truncator import shrink_response_bytes
 from ..utils.response_formatter import format_mcp_response
+from ..services.research_service import ResearchService, page_text
 
 logger = logging.getLogger("lexguard-mcp")
 VERSIONS = {"2025-03-26", "2025-06-18", "2025-11-25"}
@@ -205,6 +206,8 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
                         {"name": "list_law_names_tool", "description": "법령명 목록 조회", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "page": {"type": "integer", "minimum": 1, "default": 1}, "per_page": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}}},
                         {"name": "get_law_detail_tool", "description": "정확한 법령명으로 법령 상세 및 조문 조회", "inputSchema": {"type": "object", "properties": {"law_name": {"type": "string"}}, "required": ["law_name"]}}
                     ]
+    tools_list.append({"name":"research_law_source_tool","description":"정확한 법령/행정규칙 원문 조회. 질문에서 관련 법령을 검색한 후 정확한 명칭을 사용. index로 조문과 별표를 확인하고 article, annex, supplement, revision, full로 원문을 조회. NFPC/NFTC는 kind=rule. next_page가 있으면 계속 조회. 과거 버전은 공식 검색으로 확인한 일련번호 version_id를 명시. 개인정보 전송 금지.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"kind":{"type":"string","enum":["law","rule"],"default":"law"},"section":{"type":"string","enum":["index","article","annex","supplement","revision","full"],"default":"index"},"number":{"type":"string"},"page":{"type":"integer","minimum":1,"default":1},"version_id":{"type":"string","pattern":"^[0-9]+$"}},"required":["name"],"additionalProperties":False}})
+    research = ResearchService()
     # Standard annotations only; all tools are read-only.
     public_tools = [
         {**{k: v for k, v in tool.items() if k in {"name", "description", "inputSchema"}},
@@ -213,6 +216,18 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
     ]
     tool_names = {tool["name"] for tool in public_tools}
     async def dispatch(name, args):
+        if name == "research_law_source_tool":
+            if set(args) - {"name","kind","section","number","page","version_id"}:
+                raise ValueError("unknown argument")
+            if not isinstance(args.get("name"),str) or not args["name"].strip():
+                raise ValueError("invalid name")
+            if args.get("kind","law") not in ("law","rule") or args.get("section","index") not in ("index","article","annex","supplement","revision","full"):
+                raise ValueError("invalid selector")
+            if type(args.get("page",1)) is not int or args.get("page",1)<1:
+                raise ValueError("invalid page")
+            if "version_id" in args and (not isinstance(args["version_id"],str) or not args["version_id"].isdigit()):
+                raise ValueError("invalid version")
+            return await research.get(**args)
         if name == "health":
             return await health_service.check_health()
         if name == "search_law_tool":
@@ -276,7 +291,7 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
             return error(-32602, "Invalid params", rid)
         if method == "initialize":
             requested = params.get("protocolVersion")
-            result = {"protocolVersion": requested if requested in VERSIONS else DEFAULT_VERSION, "capabilities": {"tools": {}}, "serverInfo": {"name": "lexguard-mcp", "version": "1.2.1"}}
+            result = {"protocolVersion": requested if isinstance(requested,str) and requested in VERSIONS else DEFAULT_VERSION, "capabilities": {"tools": {}}, "serverInfo": {"name": "lexguard-mcp", "version": "1.2.1"}}
         elif method == "ping":
             result = {}
         elif method == "tools/list":
@@ -290,8 +305,12 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
                 return error(-32602, "Missing required argument", rid)
             try:
                 raw = await dispatch(name, args)
-                safe = shrink_response_bytes(redact(raw), rid)
+                safe = redact(raw)
+                if name in {"get_law_detail_tool","get_admin_rule_detail_tool"} and "detail" in safe and len(json.dumps(safe,ensure_ascii=False).encode("utf-8"))>6500:
+                    safe = {**{k:v for k,v in safe.items() if k!="detail"}, "detail": None, "detail_paginated": True, "next_tool":"research_law_source_tool", **page_text(safe["detail"])}
                 result = redact(format_mcp_response(safe, name))
+                if len(json.dumps(result,ensure_ascii=False).encode("utf-8"))>22000:
+                    result = {"content":[{"type":"text","text":"응답이 너무 큽니다. 검색 범위를 좁히거나 research_law_source_tool로 조문/페이지 단위 조회하세요."}],"isError":True}
             except (ValidationError, KeyError, TypeError, ValueError):
                 return error(-32602, "Invalid tool arguments", rid)
             except Exception:
