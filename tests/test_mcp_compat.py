@@ -180,7 +180,7 @@ class MCPCompatibilityTests(unittest.TestCase):
         service = ResearchService()
         with patch.object(service,"fetch",return_value=source):
             result = service.lookup(name,kind="rule",section="article",number="2.2.1",version_id="2100000275090")
-            self.assertEqual(json.loads(result["source_text"])["body"],body)
+            self.assertEqual(json.loads(result["source_text"])["body"],"2.2.1 다음의 기준2.2.1.1 하위 조건")
 
     def test_history_candidates_and_attachment_security(self):
         from src.services.research_service import ResearchService, official_link
@@ -192,6 +192,49 @@ class MCPCompatibilityTests(unittest.TestCase):
             self.assertEqual(fetch.call_args.args[1]["page"],2)
         self.assertIsNone(official_link("https://example.org/file.pdf"))
         self.assertEqual(official_link("/flDownload.do?flSeq=123&OC=secret"),"https://www.law.go.kr/flDownload.do?flSeq=123")
+
+    def test_final_page_and_ambiguous_technical_reference(self):
+        from src.services.research_service import page_text, technical_subtree
+        value = {"body":"가"*8000}
+        first = page_text(value)
+        self.assertFalse(first["complete"])
+        last = page_text(value,first["total_pages"])
+        self.assertTrue(last["complete"])
+        self.assertIsNone(last["next_page"])
+        self.assertIsNone(technical_subtree("2.2 제목2.2.1 조건 2.2 본문 인용2.3 다음", "2.2"))
+        self.assertEqual(technical_subtree("2.2 제목2.2.1 조건2.3 다음","2.2"),"2.2 제목2.2.1 조건")
+
+    def test_batch_and_cached_upstream(self):
+        from src.services.research_service import ResearchService
+        source = {"법령":{"기본정보":{"법령명_한글":"소방기본법","시행일자":"20200101"},"조문":{"조문단위":[{"조문번호":"16","조문내용":"원문"},{"조문번호":"17","조문내용":"다음"}]}}}
+        service = ResearchService()
+        with patch.object(service,"_fetch_uncached",return_value=source) as fetch:
+            result = service.lookup("소방기본법",section="article",numbers=["16","17","18"],version_id="123")
+            rows = json.loads(result["source_text"])
+            self.assertEqual(rows[0]["article"]["조문내용"],"원문")
+            self.assertIn("error",rows[2])
+            self.assertIn("lsiSeq=123",result["source_url"])
+            service.lookup("소방기본법",section="article",number="17",version_id="123")
+            self.assertEqual(fetch.call_count,1)
+
+    def test_research_metadata_and_request_limit(self):
+        from src.services.research_service import ResearchService
+        with patch.object(ResearchService,"get",new_callable=AsyncMock,return_value={"section":"article","source_text":"{}","complete":True}):
+            result = self.rpc("tools/call",{"name":"research_law_source_tool","arguments":{"name":"소방기본법","section":"article","numbers":["16","17"]}}).json()["result"]
+            self.assertFalse(result["isError"])
+            self.assertTrue(result["structuredContent"]["success"])
+            self.assertEqual(result["structuredContent"]["_meta"]["response_type"],"article")
+        self.assertEqual(self.client.post("/mcp",content=b"x"*262145,headers={"Content-Type":"application/json"}).status_code,413)
+
+    def test_reject_future_implicit_version_and_mismatched_version(self):
+        from src.services.research_service import ResearchService
+        service = ResearchService()
+        search = {"LawSearch":{"law":[{"법령명한글":"소방기본법","법령일련번호":"123","시행일자":"20990101"}]}}
+        with patch.object(service,"fetch",return_value=search):
+            self.assertIn("error",service.lookup("소방기본법"))
+        source = {"법령":{"기본정보":{"법령명_한글":"소방기본법","법령일련번호":"456"}}}
+        with patch.object(service,"fetch",return_value=source):
+            self.assertIn("error",service.lookup("소방기본법",version_id="123"))
 
 if __name__ == "__main__":
     unittest.main()
