@@ -2,6 +2,11 @@
 import asyncio
 import json
 import re
+import time
+from threading import RLock
+from collections import OrderedDict
+from copy import deepcopy
+from datetime import date
 from urllib.parse import quote, urljoin, urlsplit, parse_qsl, urlencode, urlunsplit
 import requests
 from ..repositories.base import BaseLawRepository, LAW_API_BASE_URL, LAW_API_SEARCH_URL
@@ -29,7 +34,7 @@ def page_text(value, page=1):
     if not 1 <= page <= len(chunks):
         return {"error": "페이지 범위 초과", "total_pages": len(chunks)}
     return {"source_text": chunks[page-1], "page": page, "total_pages": len(chunks),
-            "complete": len(chunks)==1, "next_page": page+1 if page<len(chunks) else None,
+            "complete": page==len(chunks), "next_page": page+1 if page<len(chunks) else None,
             "note": "source_text는 원문 JSON의 연속 부분입니다. 다음 페이지가 있으면 모두 조회하세요."}
 
 def article_key(number, branch=None):
@@ -72,8 +77,54 @@ def attachments(value):
             out.extend(attachments(item))
     return out
 
+def technical_subtree(body, number):
+    # Only accept a unique heading with whitespace after the complete number.
+    # Flattened text can contain references; ambiguous boundaries retain full text.
+    pattern = r"(?<![\d.])(\d+(?:\.\d+)+)\s+(?=[가-힣])"
+    markers = list(re.finditer(pattern, body))
+    hits = [m for m in markers if m[1] == number]
+    if len(hits) != 1:
+        return None
+    start = hits[0]
+    # Require a direct child or the next sibling, with monotonic numbering.
+    following = [m for m in markers if m.start() > start.start()]
+    key = tuple(map(int, number.split(".")))
+    previous = key
+    for m in following:
+        current = tuple(map(int, m[1].split(".")))
+        if current <= previous:
+            return None
+        if current[:len(key)] != key:
+            if len(current) > len(key) or current[:-1] != key[:len(current)-1] or current[-1] != key[len(current)-1]+1:
+                return None
+            return body[start.start():m.start()]
+        previous = current
+    return None
+
 class ResearchService(BaseLawRepository):
+    def __init__(self):
+        super().__init__()
+        self._cache = OrderedDict()
+        self._lock = RLock()
+
     def fetch(self, url, params):
+        key = (url, tuple(sorted(params.items())))
+        # Serialize cache misses; bounded TTL prevents indefinite stale data.
+        with self._lock:
+            now = time.monotonic()
+            cached = self._cache.get(key)
+            if cached and now - cached[0] < 60:
+                self._cache.move_to_end(key)
+                return deepcopy(cached[1])
+            result = self._fetch_uncached(url, dict(params))
+            if isinstance(result, dict) and "error" not in result:
+                self._cache[key] = (time.monotonic(), deepcopy(result))
+                self._cache.move_to_end(key)
+                while len(self._cache) > 32:
+                    self._cache.popitem(last=False)
+            return result
+
+    def _fetch_uncached(self, url, params):
         _, error = self.attach_api_key(params, None, url)
         if error:
             return error
@@ -84,9 +135,12 @@ class ResearchService(BaseLawRepository):
         response.raise_for_status()
         return response.json()
 
-    def lookup(self, name, kind="law", section="index", number=None, page=1, version_id=None):
+    def lookup(self, name, kind="law", section="index", number=None, page=1, version_id=None, numbers=None):
         try:
             target = "law" if kind=="law" else "admrul"
+            explicit_version = bool(version_id)
+            if numbers is not None and (section != "article" or kind != "law" or number is not None or not isinstance(numbers, list) or not 1 <= len(numbers) <= 10 or not all(isinstance(n, str) for n in numbers)):
+                return {"error":"다중 조문은 법령 article에서 numbers 1~10개로 조회하세요."}
             if section=="history":
                 if kind!="law":
                     return {"error":"행정규칙 연혁 검색은 아직 지원하지 않습니다."}
@@ -105,6 +159,8 @@ class ResearchService(BaseLawRepository):
                 rows = seq(root.get("law" if kind=="law" else "admrul"))
                 name_keys = ("법령명한글","법령명","lawNm") if kind=="law" else ("행정규칙명","admrulNm")
                 matches = [row for row in rows if any(normalized(row.get(k,""))==normalized(name) for k in name_keys)]
+                today = date.today().strftime("%Y%m%d")
+                matches = [row for row in matches if str(row.get("시행일자") or "00000000") <= today and str(row.get("현행연혁코드") or "") not in ("연혁", "시행예정") and str(row.get("현행여부") or "") != "N"]
                 if len(matches)!=1:
                     return {"error":"정확한 현행 명칭을 하나로 확인하지 못했습니다. 검색 결과를 확인하세요.","match_count":len(matches)}
                 version_id = matches[0].get("법령일련번호" if kind=="law" else "행정규칙일련번호") or matches[0].get("admrulSeq")
@@ -120,6 +176,12 @@ class ResearchService(BaseLawRepository):
             actual = info.get("법령명_한글") or info.get("행정규칙명") or root.get("행정규칙명")
             if not actual or normalized(actual)!=normalized(name):
                 return {"error":"원문 명칭 검증 실패","actual_name":actual}
+            effective = str(info.get("시행일자") or "")
+            actual_version = info.get("법령일련번호") if kind == "law" else info.get("행정규칙일련번호")
+            if actual_version and str(actual_version) != str(version_id):
+                return {"error":"원문 일련번호 불일치"}
+            if not explicit_version and (effective > date.today().strftime("%Y%m%d") or info.get("현행여부") == "N"):
+                return {"error":"현행 원문 검증 실패"}
             articles = seq(root.get("조문",{}).get("조문단위")) if isinstance(root.get("조문"),dict) else seq(root.get("조문"))
             annexes = seq(root.get("별표",{}).get("별표단위")) if isinstance(root.get("별표"),dict) else seq(root.get("별표"))
             if section=="article" and kind=="rule":
@@ -142,10 +204,18 @@ class ResearchService(BaseLawRepository):
                     # Preserve full body and identify the requested literal marker; never guess its end.
                     if not re.search(r"(?<![\d.])"+re.escape(number)+r"(?![\d.])",body):
                         return {"error":"기술기준 번호를 확인하지 못했습니다."}
-                    value = {"requested_number":number,"body":body,"note":"원문에 줄바꿈이 없어 전체 본문을 반환합니다. 해당 번호와 하위 조건을 확인하세요."}
+                    extracted = technical_subtree(body, number)
+                    value = {"requested_number":number,"body":extracted if extracted is not None else body,"extraction":"subtree" if extracted is not None else "full_fallback","note":"경계가 명확한 하위 항목 추출" if extracted is not None else "경계 불명확: 전체 원문 반환"}
                 else:
                     return {"error":"행정규칙 본문 구조 미지원"}
             elif section=="article":
+                if numbers is not None:
+                    keys = [article_key(n) for n in numbers]
+                    value = []
+                    for n, key in zip(numbers, keys):
+                        matches = [a for a in articles if a.get("조문여부","조문")=="조문" and a.get("조문번호") and article_key(a["조문번호"],a.get("조문가지번호"))==key]
+                        value.append({"number":n,"article":matches[0]} if len(matches)==1 else {"number":n,"error":"조문을 정확히 확인하지 못했습니다."})
+                    return {"name":actual,"version_id":str(version_id),"section":section,"effective_date":effective,"source_url":"https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq="+str(version_id),**page_text(value,page)}
                 key = article_key(number)
                 selected = [a for a in articles if a.get("조문여부","조문")=="조문" and a.get("조문번호") and article_key(a["조문번호"],a.get("조문가지번호"))==key]
                 if len(selected)!=1:
@@ -170,7 +240,7 @@ class ResearchService(BaseLawRepository):
             if value is None:
                 return {"error":"원문에 요청한 항목이 없습니다."}
             result = page_text(value,page)
-            return {"name":actual,"version_id":str(version_id),"section":section,"effective_date":info.get("시행일자"),"promulgation_date":info.get("공포일자") or info.get("발령일자"),"source_url":"https://www.law.go.kr/"+("법령/" if kind=="law" else "행정규칙/")+quote(actual),**result}
+            return {"name":actual,"version_id":str(version_id),"section":section,"effective_date":info.get("시행일자"),"promulgation_date":info.get("공포일자") or info.get("발령일자"),"source_url":("https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq="+str(version_id)) if kind=="law" else ("https://www.law.go.kr/행정규칙/"+quote(actual)),**result}
         except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
             return {"error":"공식 원문 조회 또는 구조 검증 실패. 명칭과 조회 조건을 확인하세요."}
 
