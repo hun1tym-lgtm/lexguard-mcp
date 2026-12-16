@@ -50,7 +50,17 @@ def official_link(value):
 def attachments(value):
     out = []
     if isinstance(value,dict):
+        links = value.get("첨부파일링크", [])
+        names = value.get("첨부파일명", [])
+        links = links if isinstance(links,list) else [links]
+        names = names if isinstance(names,list) else [names]
+        for i, link in enumerate(links):
+            safe = official_link(link)
+            if safe:
+                out.append({"field":"첨부파일링크","name":names[i] if i<len(names) else None,"url":safe})
         for k,v in value.items():
+            if k in ("첨부파일링크","첨부파일명"):
+                continue
             if ("링크" in k or "파일" in k) and isinstance(v,str):
                 link = official_link(v) if v.startswith(("/","https://","http://")) else None
                 if link:
@@ -81,7 +91,7 @@ class ResearchService(BaseLawRepository):
                 data = self.fetch(LAW_API_SEARCH_URL, {"target":target,"type":"JSON","query":name,"display":100,"page":1})
                 if "error" in data:
                     return data
-                root = data.get("LawSearch" if kind=="law" else "AdmRulSearch", {})
+                root = data.get("LawSearch", {}) if kind=="law" else (data.get("AdmRulSearch") or data.get("AdmrulSearch") or {})
                 rows = seq(root.get("law" if kind=="law" else "admrul"))
                 name_keys = ("법령명한글","법령명","lawNm") if kind=="law" else ("행정규칙명","admrulNm")
                 matches = [row for row in rows if any(normalized(row.get(k,""))==normalized(name) for k in name_keys)]
