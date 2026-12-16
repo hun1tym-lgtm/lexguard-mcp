@@ -155,9 +155,10 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
                             "name": "health",
                             "priority": 2,
                             "category": "utility",
-                            "description": "서비스 상태를 확인합니다. API 키 설정 상태, 환경 변수, 서버 상태 등을 확인할 때 사용합니다. 예: '서버 상태 확인', 'API 키 설정 확인'.",
+                            "description": "서버 상태 확인. probe_api=true인 경우 공식 API 실제 연결을 확인합니다.",
                             "inputSchema": {
                                 "type": "object",
+                                "properties":{"probe_api":{"type":"boolean","default":false}},
                                 "additionalProperties": False
                             },
                             "outputSchema": {
@@ -237,7 +238,7 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
                 raise ValueError("invalid annex item")
             return await research.get(**args)
         if name == "health":
-            return await health_service.check_health()
+            return await health_service.check_health(probe_api=args.get("probe_api",False))
         if name == "search_law_tool":
             req = SearchLawRequest(**args)
             return await law_service.search_law(req, arguments=req.model_dump(exclude_none=True))
