@@ -206,7 +206,7 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
                         {"name": "list_law_names_tool", "description": "법령명 목록 조회", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "page": {"type": "integer", "minimum": 1, "default": 1}, "per_page": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}}},
                         {"name": "get_law_detail_tool", "description": "정확한 법령명으로 법령 상세 및 조문 조회", "inputSchema": {"type": "object", "properties": {"law_name": {"type": "string"}}, "required": ["law_name"]}}
                     ]
-    tools_list.append({"name":"research_law_source_tool","description":"정확한 법령/행정규칙 원문 조회. 질문에서 관련 법령을 검색한 후 정확한 명칭을 사용. index로 조문과 별표를 확인하고 article, annex, supplement, revision, attachments, history, full로 원문을 조회. NFPC/NFTC는 kind=rule. next_page가 있으면 계속 조회. 과거 버전은 공식 검색으로 확인한 일련번호 version_id를 명시. 개인정보 전송 금지.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"kind":{"type":"string","enum":["law","rule"],"default":"law"},"section":{"type":"string","enum":["index","article","annex","supplement","revision","attachments","history","full"],"default":"index"},"number":{"type":"string"},"page":{"type":"integer","minimum":1,"default":1},"version_id":{"type":"string","pattern":"^[0-9]+$"}},"required":["name"],"additionalProperties":False}})
+    tools_list.append({"name":"research_law_source_tool","description":"정확한 법령/행정규칙 원문 조회. 질문에서 관련 법령을 검색한 후 정확한 명칭을 사용. index로 조문과 별표를 확인하고 article, annex, supplement, revision, attachments, history, full로 원문을 조회. NFPC/NFTC는 kind=rule. next_page가 있으면 계속 조회. 과거 버전은 공식 검색으로 확인한 일련번호 version_id를 명시. 개인정보 전송 금지.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"kind":{"type":"string","enum":["law","rule"],"default":"law"},"section":{"type":"string","enum":["index","article","annex","supplement","revision","attachments","history","full"],"default":"index"},"number":{"type":"string"},"numbers":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":10,"description":"법령의 여러 조문을 한 번에 조회"},"page":{"type":"integer","minimum":1,"default":1},"version_id":{"type":"string","pattern":"^[0-9]+$"}},"required":["name"],"additionalProperties":False}})
     research = ResearchService()
     # Standard annotations only; all tools are read-only.
     public_tools = [
@@ -217,7 +217,7 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
     tool_names = {tool["name"] for tool in public_tools}
     async def dispatch(name, args):
         if name == "research_law_source_tool":
-            if set(args) - {"name","kind","section","number","page","version_id"}:
+            if set(args) - {"name","kind","section","number","numbers","page","version_id"}:
                 raise ValueError("unknown argument")
             if not isinstance(args.get("name"),str) or not args["name"].strip():
                 raise ValueError("invalid name")
@@ -227,6 +227,8 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
                 raise ValueError("invalid page")
             if "version_id" in args and (not isinstance(args["version_id"],str) or not args["version_id"].isdigit()):
                 raise ValueError("invalid version")
+            if len(args["name"]) > 300:
+                raise ValueError("name too long")
             return await research.get(**args)
         if name == "health":
             return await health_service.check_health()
@@ -278,7 +280,12 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
         def error(code, message, rid=None, status=200):
             return reply({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}, status)
         try:
-            data = await request.json()
+            body = bytearray()
+            async for chunk in request.stream():
+                body.extend(chunk)
+                if len(body) > 262144:
+                    return error(-32600, "Request too large", status=413)
+            data = json.loads(body)
         except Exception:
             return error(-32700, "Parse error", status=400)
         if not isinstance(data, dict) or data.get("jsonrpc") != "2.0" or not isinstance(data.get("method"), str):
@@ -308,7 +315,12 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
                 safe = redact(raw)
                 if name in {"get_law_detail_tool","get_admin_rule_detail_tool"} and "detail" in safe and len(json.dumps(safe,ensure_ascii=False).encode("utf-8"))>6500:
                     safe = {**{k:v for k,v in safe.items() if k!="detail"}, "detail": None, "detail_paginated": True, "next_tool":"research_law_source_tool", **page_text(safe["detail"])}
-                result = redact(format_mcp_response(safe, name))
+                if name == "research_law_source_tool":
+                    safe["success"] = "error" not in safe
+                    safe["_meta"] = {"response_type": safe.get("section", "error"), "fields": sorted(k for k in safe if k != "_meta")}
+                    result = {"content":[{"type":"text","text":json.dumps(safe,ensure_ascii=False)}],"structuredContent":safe,"isError":not safe["success"]}
+                else:
+                    result = redact(format_mcp_response(safe, name))
                 if len(json.dumps(result,ensure_ascii=False).encode("utf-8"))>22000:
                     result = {"content":[{"type":"text","text":"응답이 너무 큽니다. 검색 범위를 좁히거나 research_law_source_tool로 조문/페이지 단위 조회하세요."}],"isError":True}
             except (ValidationError, KeyError, TypeError, ValueError):
