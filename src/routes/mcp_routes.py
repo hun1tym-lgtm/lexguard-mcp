@@ -206,7 +206,7 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
                         {"name": "list_law_names_tool", "description": "법령명 목록 조회", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "page": {"type": "integer", "minimum": 1, "default": 1}, "per_page": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}}},
                         {"name": "get_law_detail_tool", "description": "정확한 법령명으로 법령 상세 및 조문 조회", "inputSchema": {"type": "object", "properties": {"law_name": {"type": "string"}}, "required": ["law_name"]}}
                     ]
-    tools_list.append({"name":"research_law_source_tool","description":"정확한 법령/행정규칙 원문 조회. 질문에서 관련 법령을 검색한 후 정확한 명칭을 사용. index로 조문과 별표를 확인하고 article, annex, supplement, revision, attachments, history, full로 원문을 조회. NFPC/NFTC는 kind=rule. next_page가 있으면 계속 조회. 과거 버전은 공식 검색으로 확인한 일련번호 version_id를 명시. 개인정보 전송 금지.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"kind":{"type":"string","enum":["law","rule"],"default":"law"},"section":{"type":"string","enum":["index","article","annex","supplement","revision","attachments","history","full"],"default":"index"},"number":{"type":"string"},"verify":{"type":"boolean","description":"서버 내부 전체 JSON 재조립 검증","default":false},"expected_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"numbers":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":10,"description":"법령의 여러 조문을 한 번에 조회"},"page":{"type":"integer","minimum":1,"default":1},"version_id":{"type":"string","pattern":"^[0-9]+$"}},"required":["name"],"additionalProperties":False}})
+    tools_list.append({"name":"research_law_source_tool","description":"정확한 법령/행정규칙 원문 조회. 질문에서 관련 법령을 검색한 후 정확한 명칭을 사용. index로 조문과 별표를 확인하고 article, annex, supplement, revision, attachments, history, full로 원문을 조회. NFPC/NFTC는 kind=rule. next_page가 있으면 계속 조회. 과거 버전은 공식 검색으로 확인한 일련번호 version_id를 명시. 개인정보 전송 금지.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"kind":{"type":"string","enum":["law","rule"],"default":"law"},"section":{"type":"string","enum":["index","article","annex","supplement","revision","attachments","attachment_content","history","full"],"default":"index"},"number":{"type":"string"},"attachment_id":{"type":"string","pattern":"^[0-9]{1,20}$"},"annex_item":{"type":"integer","minimum":1},"verify":{"type":"boolean","description":"서버 내부 전체 JSON 재조립 검증","default":false},"expected_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"numbers":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":10,"description":"법령의 여러 조문을 한 번에 조회"},"page":{"type":"integer","minimum":1,"default":1},"version_id":{"type":"string","pattern":"^[0-9]+$"}},"required":["name"],"additionalProperties":False}})
     research = ResearchService()
     # Standard annotations only; all tools are read-only.
     public_tools = [
@@ -217,11 +217,11 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
     tool_names = {tool["name"] for tool in public_tools}
     async def dispatch(name, args):
         if name == "research_law_source_tool":
-            if set(args) - {"name","kind","section","number","numbers","page","version_id","verify","expected_sha256"}:
+            if set(args) - {"name","kind","section","number","numbers","page","version_id","verify","expected_sha256","attachment_id","annex_item"}:
                 raise ValueError("unknown argument")
             if not isinstance(args.get("name"),str) or not args["name"].strip():
                 raise ValueError("invalid name")
-            if args.get("kind","law") not in ("law","rule") or args.get("section","index") not in ("index","article","annex","supplement","revision","attachments","history","full"):
+            if args.get("kind","law") not in ("law","rule") or args.get("section","index") not in ("index","article","annex","supplement","revision","attachments","attachment_content","history","full"):
                 raise ValueError("invalid selector")
             if type(args.get("page",1)) is not int or args.get("page",1)<1:
                 raise ValueError("invalid page")
@@ -231,6 +231,10 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
                 raise ValueError("name too long")
             if type(args.get("verify",False)) is not bool or ("expected_sha256" in args and (not isinstance(args["expected_sha256"],str) or not re.fullmatch(r"[a-f0-9]{64}",args["expected_sha256"]))):
                 raise ValueError("invalid verification argument")
+            if "attachment_id" in args and (args.get("section")!="attachment_content" or not isinstance(args["attachment_id"],str) or not re.fullmatch(r"[0-9]{1,20}",args["attachment_id"])):
+                raise ValueError("invalid attachment ID")
+            if "annex_item" in args and (args.get("section")!="annex" or type(args["annex_item"]) is not int or args["annex_item"]<1):
+                raise ValueError("invalid annex item")
             return await research.get(**args)
         if name == "health":
             return await health_service.check_health()
@@ -315,6 +319,8 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
             try:
                 raw = await dispatch(name, args)
                 safe = redact(raw)
+                if name == "research_law_source_tool" and "source_sha256" in raw and safe != raw:
+                    safe = {"error":"원문에 보호 대상 정보가 포함되어 무결성을 유지한 반환이 불가능합니다."}
                 if name in {"get_law_detail_tool","get_admin_rule_detail_tool"} and "detail" in safe and len(json.dumps(safe,ensure_ascii=False).encode("utf-8"))>6500:
                     safe = {**{k:v for k,v in safe.items() if k!="detail"}, "detail": None, "detail_paginated": True, "next_tool":"research_law_source_tool", **page_text(safe["detail"])}
                 if name == "research_law_source_tool":
