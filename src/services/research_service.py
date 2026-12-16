@@ -87,6 +87,16 @@ class ResearchService(BaseLawRepository):
     def lookup(self, name, kind="law", section="index", number=None, page=1, version_id=None):
         try:
             target = "law" if kind=="law" else "admrul"
+            if section=="history":
+                if kind!="law":
+                    return {"error":"행정규칙 연혁 검색은 아직 지원하지 않습니다."}
+                data = self.fetch(LAW_API_SEARCH_URL, {"target":"law","type":"JSON","query":name,"display":50,"page":page,"nw":2})
+                if "error" in data:
+                    return data
+                root = data.get("LawSearch", {})
+                rows = seq(root.get("law"))
+                matches = [row for row in rows if normalized(row.get("법령명한글",""))==normalized(name)]
+                return {"name":name,"section":"history","search_page":page,"total_search_results":root.get("totalCnt"),"versions":[{"version_id":row.get("법령일련번호"),"effective_date":row.get("시행일자"),"promulgation_date":row.get("공포일자"),"promulgation_number":row.get("공포번호"),"status":row.get("현행연혁코드"),"revision_type":row.get("제개정구분명")} for row in matches],"note":"검색 API의 연혁 후보입니다. 현행 여부 및 시행일은 원문 조회로 재확인하세요. 검색 페이지에 정확 일치가 없을 수도 있습니다."}
             if not version_id:
                 data = self.fetch(LAW_API_SEARCH_URL, {"target":target,"type":"JSON","query":name,"display":100,"page":1})
                 if "error" in data:
