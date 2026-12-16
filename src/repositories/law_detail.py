@@ -185,9 +185,9 @@ class LawDetailRepository(BaseLawRepository):
             return {
                 "law_name": law_name_found or law_name,
                 "law_id": law_id,
-                "detail": json.dumps(detail_data, ensure_ascii=False, indent=2)[:2000] if detail_data else detail_response.text[:2000],
+                "detail": detail_data if detail_data is not None else detail_response.text,
                 "api_url": detail_response.url,
-                "note": "전체 내용은 API URL에서 확인하세요."
+                "note": "원문 데이터. MCP에서는 필요한 조문이나 구성 단위를 페이지별로 조회할 수 있습니다."
                 }
                 
         except requests.exceptions.Timeout:
