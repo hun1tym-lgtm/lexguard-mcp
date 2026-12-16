@@ -31,7 +31,7 @@ class MCPCompatibilityTests(unittest.TestCase):
         self.assertEqual(self.client.get("/mcp").status_code, 405)
     def test_tools(self):
         names = {t["name"] for t in self.rpc("tools/list").json()["result"]["tools"]}
-        self.assertEqual(names, {"health","legal_qa_tool","document_issue_tool","search_admin_rule_tool","get_admin_rule_detail_tool","search_law_tool","list_law_names_tool","get_law_detail_tool"})
+        self.assertEqual(names, {"health","legal_qa_tool","document_issue_tool","search_admin_rule_tool","get_admin_rule_detail_tool","search_law_tool","list_law_names_tool","get_law_detail_tool","research_law_source_tool"})
     def test_missing_tools_dispatch(self):
         for name, args, mock in (
             ("search_law_tool", {"query":"소방기본법"}, self.law.search_law),
@@ -133,6 +133,31 @@ class MCPCompatibilityTests(unittest.TestCase):
             for secret in ("server-secret-123","alias-secret-456","third-secret"):
                 self.assertNotIn(secret, rendered)
             self.assertIn("target=law", rendered)
+
+    def test_research_exact_article_and_pages(self):
+        from src.services.research_service import ResearchService, page_text
+        source = {"법령":{"기본정보":{"법령명_한글":"소방기본법","시행일자":"20260903"},"조문":{"조문단위":[{"조문번호":"16","조문제목":"소방활동","조문내용":"가"*3000},{"조문번호":"16","조문가지번호":"2","조문내용":"다른 조문"}]},"별표":{"별표단위":{"별표번호":"0001","별표내용":"기준"}},"부칙":{"부칙내용":"시행일"}}}
+        service = ResearchService()
+        with patch.object(service,"fetch",side_effect=[{"LawSearch":{"law":[{"법령명한글":"소방기본법","법령일련번호":"123"}]}},source]):
+            result = service.lookup("소방기본법", section="article", number="제16조")
+        self.assertEqual(result["effective_date"],"20260903")
+        self.assertGreater(result["total_pages"],1)
+        original = source["법령"]["조문"]["조문단위"][0]
+        combined = "".join(page_text(original,i)["source_text"] for i in range(1,result["total_pages"]+1))
+        self.assertEqual(json.loads(combined),original)
+        self.assertNotIn("다른 조문",combined)
+
+    def test_research_refuses_fuzzy_match(self):
+        from src.services.research_service import ResearchService
+        service = ResearchService()
+        with patch.object(service,"fetch",return_value={"LawSearch":{"law":[{"법령명한글":"소방기본법 시행령","법령일련번호":"123"}]}}):
+            self.assertIn("error",service.lookup("소방기본법"))
+
+    def test_long_legacy_detail_has_continuation(self):
+        self.law.get_law_detail.return_value = {"law_name":"소방기본법","detail":{"text":"가"*10000}}
+        result = self.rpc("tools/call",{"name":"get_law_detail_tool","arguments":{"law_name":"소방기본법"}}).json()["result"]
+        self.assertTrue(result["structuredContent"]["detail_paginated"])
+        self.assertGreater(result["structuredContent"]["total_pages"],1)
 
 if __name__ == "__main__":
     unittest.main()
