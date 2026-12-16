@@ -9,6 +9,7 @@ from copy import deepcopy
 from datetime import date
 from urllib.parse import quote, urljoin, urlsplit, parse_qsl, urlencode, urlunsplit
 import requests
+from .source_integrity import digest, image_ids, technical_extract, verify_pages
 from ..repositories.base import BaseLawRepository, LAW_API_BASE_URL, LAW_API_SEARCH_URL
 
 def normalized(s):
@@ -17,7 +18,7 @@ def normalized(s):
 def seq(value):
     return value if isinstance(value, list) else [value] if isinstance(value, dict) else []
 
-def page_text(value, page=1):
+def page_text(value, page=1, verify=False):
     # Page the serialized source without omission; each page is valid outer JSON.
     original = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     chunks = []
@@ -33,9 +34,16 @@ def page_text(value, page=1):
     chunks.append("".join(buf))
     if not 1 <= page <= len(chunks):
         return {"error": "페이지 범위 초과", "total_pages": len(chunks)}
-    return {"source_text": chunks[page-1], "page": page, "total_pages": len(chunks),
+    sha = digest(original)
+    result = {"source_sha256":sha,"page_sha256":digest(chunks[page-1]),
+            "source_bytes":len(original.encode("utf-8")),"page_bytes":len(chunks[page-1].encode("utf-8")),
+            "hash_encoding":"UTF-8; compact JSON; ensure_ascii=False; key order preserved",
+            "source_text": chunks[page-1], "page": page, "total_pages": len(chunks),
             "complete": page==len(chunks), "next_page": page+1 if page<len(chunks) else None,
             "note": "source_text는 원문 JSON의 연속 부분입니다. 다음 페이지가 있으면 모두 조회하세요."}
+    if verify:
+        result["verification"] = {**verify_pages([{"page":i+1,"total_pages":len(chunks),"source_text":part,"source_sha256":sha} for i,part in enumerate(chunks)]),"scope":"server_internal","client_receipt_verified":None}
+    return result
 
 def article_key(number, branch=None):
     m = re.fullmatch(r"(?:제)?\s*(\d+)\s*(?:조)?(?:\s*의\s*(\d+))?", str(number).strip())
@@ -78,28 +86,8 @@ def attachments(value):
     return out
 
 def technical_subtree(body, number):
-    # Only accept a unique heading with whitespace after the complete number.
-    # Flattened text can contain references; ambiguous boundaries retain full text.
-    pattern = r"(?<![\d.])(\d+(?:\.\d+)+)\s+(?=[가-힣])"
-    markers = list(re.finditer(pattern, body))
-    hits = [m for m in markers if m[1] == number]
-    if len(hits) != 1:
-        return None
-    start = hits[0]
-    # Require a direct child or the next sibling, with monotonic numbering.
-    following = [m for m in markers if m.start() > start.start()]
-    key = tuple(map(int, number.split(".")))
-    previous = key
-    for m in following:
-        current = tuple(map(int, m[1].split(".")))
-        if current <= previous:
-            return None
-        if current[:len(key)] != key:
-            if len(current) > len(key) or current[:-1] != key[:len(current)-1] or current[-1] != key[len(current)-1]+1:
-                return None
-            return body[start.start():m.start()]
-        previous = current
-    return None
+    result = technical_extract(body, number)
+    return result.get("body") if result.get("extraction_complete") else None
 
 class ResearchService(BaseLawRepository):
     def __init__(self):
@@ -135,7 +123,7 @@ class ResearchService(BaseLawRepository):
         response.raise_for_status()
         return response.json()
 
-    def lookup(self, name, kind="law", section="index", number=None, page=1, version_id=None, numbers=None):
+    def lookup(self, name, kind="law", section="index", number=None, page=1, version_id=None, numbers=None, verify=False, expected_sha256=None):
         try:
             target = "law" if kind=="law" else "admrul"
             explicit_version = bool(version_id)
@@ -200,12 +188,9 @@ class ResearchService(BaseLawRepository):
                 elif isinstance(body,str):
                     if not number or not re.fullmatch(r"\d+(?:\.\d+)+",number):
                         return {"error":"기술기준은 2.2.1 같은 번호를 입력하세요."}
-                    # Flattened technical text has no reliable paragraph delimiters.
-                    # Preserve full body and identify the requested literal marker; never guess its end.
-                    if not re.search(r"(?<![\d.])"+re.escape(number)+r"(?![\d.])",body):
-                        return {"error":"기술기준 번호를 확인하지 못했습니다."}
-                    extracted = technical_subtree(body, number)
-                    value = {"requested_number":number,"body":extracted if extracted is not None else body,"extraction":"subtree" if extracted is not None else "full_fallback","note":"경계가 명확한 하위 항목 추출" if extracted is not None else "경계 불명확: 전체 원문 반환"}
+                    value = technical_extract(body, number)
+                    if "error" in value:
+                        return value
                 else:
                     return {"error":"행정규칙 본문 구조 미지원"}
             elif section=="article":
@@ -215,7 +200,7 @@ class ResearchService(BaseLawRepository):
                     for n, key in zip(numbers, keys):
                         matches = [a for a in articles if a.get("조문여부","조문")=="조문" and a.get("조문번호") and article_key(a["조문번호"],a.get("조문가지번호"))==key]
                         value.append({"number":n,"article":matches[0]} if len(matches)==1 else {"number":n,"error":"조문을 정확히 확인하지 못했습니다."})
-                    return {"name":actual,"version_id":str(version_id),"section":section,"effective_date":effective,"source_url":"https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq="+str(version_id),**page_text(value,page)}
+                    return {"name":actual,"version_id":str(version_id),"section":section,"effective_date":effective,"source_url":"https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq="+str(version_id),**self.source_page(value,page,verify,expected_sha256)}
                 key = article_key(number)
                 selected = [a for a in articles if a.get("조문여부","조문")=="조문" and a.get("조문번호") and article_key(a["조문번호"],a.get("조문가지번호"))==key]
                 if len(selected)!=1:
@@ -239,10 +224,17 @@ class ResearchService(BaseLawRepository):
                 value = root
             if value is None:
                 return {"error":"원문에 요청한 항목이 없습니다."}
-            result = page_text(value,page)
+            result = self.source_page(value,page,verify,expected_sha256)
             return {"name":actual,"version_id":str(version_id),"section":section,"effective_date":info.get("시행일자"),"promulgation_date":info.get("공포일자") or info.get("발령일자"),"source_url":("https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq="+str(version_id)) if kind=="law" else ("https://www.law.go.kr/행정규칙/"+quote(actual)),**result}
         except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
             return {"error":"공식 원문 조회 또는 구조 검증 실패. 명칭과 조회 조건을 확인하세요."}
+
+    @staticmethod
+    def source_page(value, page, verify, expected_sha256):
+        result = page_text(value, page, verify)
+        if expected_sha256 and result.get("source_sha256") != expected_sha256:
+            return {"error":"원문 해시 불일치: 첫 페이지부터 다시 조회하세요.","checksum_verified":False}
+        return result
 
     async def get(self, **kwargs):
         return await asyncio.to_thread(self.lookup, **kwargs)
