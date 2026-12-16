@@ -236,5 +236,84 @@ class MCPCompatibilityTests(unittest.TestCase):
         with patch.object(service,"fetch",return_value=source):
             self.assertIn("error",service.lookup("소방기본법",version_id="123"))
 
+class SourceIntegrityTests(unittest.TestCase):
+    def fixtures(self):
+        from pathlib import Path
+        return json.loads((Path(__file__).parent/"fixtures/fire_rules_20261216.json").read_text(encoding="utf-8"))
+
+    def test_actual_nftc605(self):
+        from src.services.source_integrity import technical_extract
+        body=self.fixtures()["지하구의 화재안전기술기준(NFTC 605)"]["AdmRulService"]["조문내용"]
+        result=technical_extract(body,"2.8")
+        self.assertTrue(result["extraction_complete"],result.get("warnings"))
+        self.assertEqual(result["body"],body[body.index("2.8 통합감시시설"):])
+        self.assertEqual(result["child_numbers"],["2.8.1","2.8.1.1","2.8.1.2","2.8.1.3"])
+        self.assertEqual(result["related_tables"],["2.8.1.3"])
+        self.assertEqual(result["unresolved_references"],["166843413","166843415","166843417"])
+        self.assertTrue(technical_extract(body,"2.8.1.3")["extraction_complete"])
+        for n in ("1.4","1.5"):
+            self.assertTrue(technical_extract(body,n)["extraction_complete"])
+        self.assertIn("error",technical_extract(body,"9.99"))
+
+    def test_actual_nftc301(self):
+        from src.services.source_integrity import technical_extract
+        body=self.fixtures()["피난기구의 화재안전기술기준(NFTC 301)"]["AdmRulService"]["조문내용"]
+        result=technical_extract(body,"2.2")
+        self.assertTrue(result["extraction_complete"],result.get("warnings"))
+        self.assertEqual(result["body"],body[body.index("2.2 설치제외"):body.index("2.3 피난기구 설치의 감소")])
+        self.assertEqual(result["child_count"],17)
+
+    def test_integrity_failures(self):
+        from src.services.research_service import page_text
+        from src.services.source_integrity import verify_pages
+        value={"text":"가"*9000}
+        first=page_text(value,verify=True)
+        pages=[{**page_text(value,i),"name":"법","version_id":"1","effective_date":"20200101","section":"full"} for i in range(1,first["total_pages"]+1)]
+        self.assertTrue(verify_pages(pages)["source_complete"])
+        self.assertFalse(verify_pages(pages[1:])["source_complete"])
+        self.assertFalse(verify_pages(pages+[pages[0]])["source_complete"])
+        self.assertFalse(verify_pages([dict(pages[0],version_id="2")]+pages[1:])["source_complete"])
+        self.assertFalse(verify_pages([dict(pages[0],source_text="changed")]+pages[1:])["source_complete"])
+        self.assertFalse(verify_pages(pages,"0"*64)["checksum_verified"])
+        self.assertTrue(first["verification"]["checksum_verified"])
+        self.assertIsNone(first["verification"]["client_receipt_verified"])
+
+    def test_annex2_actual(self):
+        from pathlib import Path
+        from src.services.research_service import ResearchService
+        data=json.loads((Path(__file__).parent/"fixtures/annex2_20261216.json").read_text(encoding="utf-8"))
+        name="소방시설 설치 및 관리에 관한 법률 시행령"
+        root={"법령":{"기본정보":{"법령명_한글":name,"시행일자":"20261002"},"별표":{"별표단위":data["annex"]}}}
+        s=ResearchService()
+        with patch.object(s,"fetch",return_value=root):
+            result=s.lookup(name,section="annex",number="2",annex_item=28,version_id=data["version"],verify=True)
+        lines=json.loads(result["source_text"])["lines"]
+        flat=[line for group in data["annex"][0]["별표내용"] for line in (group if isinstance(group,list) else [group])]
+        start=next(i for i,x in enumerate(flat) if x.strip().startswith("28. 지하구"))
+        end=next(i for i,x in enumerate(flat) if x.strip().startswith("29. 국가유산"))
+        self.assertEqual(lines,flat[start:end])
+
+    def test_hwpx_structure_and_download_failure(self):
+        import io,zipfile
+        from src.services.attachment_extract import parse_hwpx,extract_attachment,download
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,"w") as z:
+            z.writestr("Contents/section0.xml",'<section><p><t>표 2.8.1.3</t></p><p><tbl rowCnt="1" colCnt="2"><tr><tc><cellAddr rowAddr="0" colAddr="0"/><cellSpan rowSpan="1" colSpan="2"/><p><t>원문</t></p></tc></tr></tbl></p></section>')
+        tables=parse_hwpx(buf.getvalue())
+        self.assertEqual(tables[0]["rows"][0][0]["span"]["colSpan"],"2")
+        self.assertEqual(tables[0]["rows"][0][0]["paragraphs"],["원문"])
+        with self.assertRaises(ValueError):
+            download("https://example.org/flDownload.do?flSeq=1")
+        with patch("src.services.attachment_extract.download",side_effect=ValueError):
+            self.assertEqual(extract_attachment("https://law.go.kr/flDownload.do?flSeq=1","a.hwpx")["status"],"unresolved")
+
+    def test_retry_timeout(self):
+        import requests
+        from src.services.research_service import ResearchService
+        with patch.dict(os.environ,{"LAW_API_KEY":"test-secret-123"}),patch("src.services.research_service.requests.get",side_effect=requests.Timeout) as get,patch("src.services.research_service.time.sleep"):
+            result=ResearchService()._fetch_uncached("https://www.law.go.kr/DRF/lawSearch.do",{})
+        self.assertIn("error",result)
+        self.assertEqual(get.call_count,3)
+
 if __name__ == "__main__":
     unittest.main()
