@@ -90,7 +90,7 @@ class ResearchService(BaseLawRepository):
             if section=="history":
                 if kind!="law":
                     return {"error":"행정규칙 연혁 검색은 아직 지원하지 않습니다."}
-                data = self.fetch(LAW_API_SEARCH_URL, {"target":"law","type":"JSON","query":name,"display":50,"page":page,"nw":2})
+                data = self.fetch(LAW_API_SEARCH_URL, {"target":"eflaw","type":"JSON","query":name,"display":50,"page":page,"nw":1,"sort":"efdes"})
                 if "error" in data:
                     return data
                 root = data.get("LawSearch", {})
