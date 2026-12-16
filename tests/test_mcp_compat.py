@@ -159,5 +159,39 @@ class MCPCompatibilityTests(unittest.TestCase):
         self.assertTrue(result["structuredContent"]["detail_paginated"])
         self.assertGreater(result["structuredContent"]["total_pages"],1)
 
+    def test_observed_nfpc_structure_and_attachments(self):
+        from src.services.research_service import ResearchService
+        name = "피난기구의 화재안전성능기준(NFPC 301)"
+        source = {"AdmRulService":{"행정규칙기본정보":{"행정규칙명":name,"시행일자":"20260301","현행여부":"Y"},"조문내용":["제1조(목적) 원문","제2조(적용범위) 원문","제2조의2(예외) 다른 조문"],"첨부파일":{"첨부파일링크":["http://law.go.kr/flDownload.do?flSeq=159242577","http://law.go.kr/flDownload.do?flSeq=159242581"],"첨부파일명":["본문.hwp","본문.pdf"]}}}
+        service = ResearchService()
+        with patch.object(service,"fetch",return_value=source):
+            result = service.lookup(name,kind="rule",section="article",number="제2조",version_id="2100000269698")
+            self.assertEqual(json.loads(result["source_text"]),"제2조(적용범위) 원문")
+            result = service.lookup(name,kind="rule",section="attachments",version_id="2100000269698")
+            files = json.loads(result["source_text"])
+            self.assertEqual([f["name"] for f in files],["본문.hwp","본문.pdf"])
+            self.assertTrue(all(f["url"].startswith("https://law.go.kr/") for f in files))
+
+    def test_observed_nftc_flat_text(self):
+        from src.services.research_service import ResearchService
+        name = "피난기구의 화재안전기술기준(NFTC 301)"
+        body = "2.2 설치제외2.2.1 다음의 기준2.2.1.1 하위 조건2.2.2 다른 기준"
+        source = {"AdmRulService":{"행정규칙기본정보":{"행정규칙명":name},"조문내용":body}}
+        service = ResearchService()
+        with patch.object(service,"fetch",return_value=source):
+            result = service.lookup(name,kind="rule",section="article",number="2.2.1",version_id="2100000275090")
+            self.assertEqual(json.loads(result["source_text"])["body"],body)
+
+    def test_history_candidates_and_attachment_security(self):
+        from src.services.research_service import ResearchService, official_link
+        service = ResearchService()
+        source = {"LawSearch":{"totalCnt":"2","law":[{"법령명한글":"소방기본법","법령일련번호":"123","현행연혁코드":"연혁","시행일자":"20200101"},{"법령명한글":"소방기본법 시행령","법령일련번호":"456"}]}}
+        with patch.object(service,"fetch",return_value=source) as fetch:
+            result = service.lookup("소방기본법",section="history",page=2)
+            self.assertEqual([v["version_id"] for v in result["versions"]],["123"])
+            self.assertEqual(fetch.call_args.args[1]["page"],2)
+        self.assertIsNone(official_link("https://example.org/file.pdf"))
+        self.assertEqual(official_link("/flDownload.do?flSeq=123&OC=secret"),"https://www.law.go.kr/flDownload.do?flSeq=123")
+
 if __name__ == "__main__":
     unittest.main()
