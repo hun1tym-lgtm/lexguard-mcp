@@ -206,7 +206,7 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
                         {"name": "list_law_names_tool", "description": "법령명 목록 조회", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "page": {"type": "integer", "minimum": 1, "default": 1}, "per_page": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}}},
                         {"name": "get_law_detail_tool", "description": "정확한 법령명으로 법령 상세 및 조문 조회", "inputSchema": {"type": "object", "properties": {"law_name": {"type": "string"}}, "required": ["law_name"]}}
                     ]
-    tools_list.append({"name":"research_law_source_tool","description":"정확한 법령/행정규칙 원문 조회. 질문에서 관련 법령을 검색한 후 정확한 명칭을 사용. index로 조문과 별표를 확인하고 article, annex, supplement, revision, full로 원문을 조회. NFPC/NFTC는 kind=rule. next_page가 있으면 계속 조회. 과거 버전은 공식 검색으로 확인한 일련번호 version_id를 명시. 개인정보 전송 금지.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"kind":{"type":"string","enum":["law","rule"],"default":"law"},"section":{"type":"string","enum":["index","article","annex","supplement","revision","full"],"default":"index"},"number":{"type":"string"},"page":{"type":"integer","minimum":1,"default":1},"version_id":{"type":"string","pattern":"^[0-9]+$"}},"required":["name"],"additionalProperties":False}})
+    tools_list.append({"name":"research_law_source_tool","description":"정확한 법령/행정규칙 원문 조회. 질문에서 관련 법령을 검색한 후 정확한 명칭을 사용. index로 조문과 별표를 확인하고 article, annex, supplement, revision, attachments, history, full로 원문을 조회. NFPC/NFTC는 kind=rule. next_page가 있으면 계속 조회. 과거 버전은 공식 검색으로 확인한 일련번호 version_id를 명시. 개인정보 전송 금지.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"kind":{"type":"string","enum":["law","rule"],"default":"law"},"section":{"type":"string","enum":["index","article","annex","supplement","revision","attachments","history","full"],"default":"index"},"number":{"type":"string"},"page":{"type":"integer","minimum":1,"default":1},"version_id":{"type":"string","pattern":"^[0-9]+$"}},"required":["name"],"additionalProperties":False}})
     research = ResearchService()
     # Standard annotations only; all tools are read-only.
     public_tools = [
@@ -221,7 +221,7 @@ def register_mcp_routes(api: FastAPI, law_service: LawService, health_service: H
                 raise ValueError("unknown argument")
             if not isinstance(args.get("name"),str) or not args["name"].strip():
                 raise ValueError("invalid name")
-            if args.get("kind","law") not in ("law","rule") or args.get("section","index") not in ("index","article","annex","supplement","revision","full"):
+            if args.get("kind","law") not in ("law","rule") or args.get("section","index") not in ("index","article","annex","supplement","revision","attachments","history","full"):
                 raise ValueError("invalid selector")
             if type(args.get("page",1)) is not int or args.get("page",1)<1:
                 raise ValueError("invalid page")
